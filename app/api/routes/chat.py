@@ -202,7 +202,7 @@ async def chat_completion(
                 if prov.total_tokens is not None
                 else estimated_tokens
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             await metrics.increment("timeout_errors")
             REQUEST_COUNTER.labels(status="504", tier="router", cached="false").inc()
             raise HTTPException(

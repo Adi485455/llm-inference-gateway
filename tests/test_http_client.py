@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+import app.services.router as router_module
 from app.main import app, lifespan
 from app.services.llm_provider import (
     GroqProvider,
@@ -13,7 +14,6 @@ from app.services.llm_provider import (
     _post,
     vLLMProvider,
 )
-import app.services.router as router_module
 from app.services.router import ModelProfile
 
 

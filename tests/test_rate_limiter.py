@@ -9,17 +9,18 @@ Tests verify:
   - preflight_check delegates correctly
   - get_current_usage reads without consuming
 """
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 import app.core.rate_limiter as rl_module
 from app.core.rate_limiter import (
+    RateLimitResult,
     consume_tokens,
     get_current_usage,
     preflight_check,
     reserve_tokens,
     settle_tokens,
-    RateLimitResult,
 )
 
 

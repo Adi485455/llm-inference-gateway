@@ -6,8 +6,8 @@ Covers:
   - Redis GET/SET happy path (mocked Redis)
   - Graceful degradation when Redis raises exceptions
 """
-import pytest
 from unittest.mock import AsyncMock, patch
+
 from app.services.cache import generate_cache_key, get_cached_response, set_cached_response
 
 

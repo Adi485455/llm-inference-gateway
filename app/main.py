@@ -4,9 +4,10 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 
-from app.api.routes.health import router as health_router
 from app.api.routes.chat import router as chat_router
-from app.api.routes.metrics import router as metrics_router, prom_router
+from app.api.routes.health import router as health_router
+from app.api.routes.metrics import prom_router
+from app.api.routes.metrics import router as metrics_router
 from app.core.config import settings
 from app.core.middleware import RequestIDFilter, RequestIDMiddleware
 from app.core.redis_client import redis_client

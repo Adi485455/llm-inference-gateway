@@ -12,9 +12,9 @@ Covers:
   - Router trips breaker on consecutive LLMProviderError failures
 """
 import asyncio
-import pytest
 from unittest.mock import AsyncMock, patch
 
+import app.services.router as router_module
 from app.core.circuit_breaker import (
     CircuitBreaker,
     CircuitState,
@@ -22,7 +22,6 @@ from app.core.circuit_breaker import (
     get_breaker,
 )
 from app.services.llm_provider import LLMProviderError, ProviderResponse
-import app.services.router as router_module
 from app.services.router import ModelProfile
 
 

@@ -3,7 +3,7 @@ Tests for app/core/token_counter.py
 
 These are pure functions — no I/O, no mocking needed.
 """
-from app.core.token_counter import estimate_tokens_text, estimate_tokens_messages
+from app.core.token_counter import estimate_tokens_messages, estimate_tokens_text
 
 
 class TestEstimateTokensText:

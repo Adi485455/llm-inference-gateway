@@ -11,8 +11,8 @@ import httpx
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
 
-from app.core.redis_client import redis_client
 from app.core.config import settings
+from app.core.redis_client import redis_client
 
 router = APIRouter(tags=["Health"])
 logger = logging.getLogger(__name__)

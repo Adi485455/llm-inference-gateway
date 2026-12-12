@@ -6,7 +6,7 @@ Tests the two-stage admission control:
   2. Queue depth: at most M waiting; beyond that → backpressure (False)
 """
 import asyncio
-import pytest
+
 from app.core.queue import BoundedQueue
 
 

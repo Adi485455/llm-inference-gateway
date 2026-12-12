@@ -15,9 +15,8 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.rate_limiter import RateLimitResult
 from app.core.security import verify_api_key
-from app.services.llm_provider import LLMProviderError, ProviderResponse
+from app.services.llm_provider import LLMProviderError
 from app.services.router import RoutingResult
-
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -200,7 +199,7 @@ class TestChatEndpoint:
             patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.settle_tokens", settle_mock),
             patch("app.api.routes.chat.request_queue") as mock_q,
-            patch("app.api.routes.chat.llm_route", AsyncMock(side_effect=asyncio.TimeoutError())),
+            patch("app.api.routes.chat.llm_route", AsyncMock(side_effect=TimeoutError())),
         ):
             mock_q.acquire = AsyncMock(return_value=True)
             mock_q.release = MagicMock()

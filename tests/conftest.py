@@ -14,8 +14,10 @@ os.environ.setdefault("TOKEN_BUDGET_PER_KEY", "10000")
 os.environ.setdefault("RATE_LIMIT_WINDOW_SECONDS", "86400")
 os.environ.setdefault("TOKEN_BUDGET_WARN_THRESHOLD", "0.80")
 
-import pytest
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
 from app.core.circuit_breaker import _breakers
 from app.services.llm_provider import ProviderResponse
 

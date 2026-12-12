@@ -8,17 +8,17 @@ Covers:
   - All providers fail → raises LLMProviderError
   - fallback_count is correctly tracked
 """
+from unittest.mock import AsyncMock, patch
+
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
-from app.services.llm_provider import ProviderResponse, LLMProviderError
+
 import app.services.router as router_module
+from app.services.llm_provider import LLMProviderError, ProviderResponse
 from app.services.router import (
     ModelProfile,
     RoutingResult,
     _select_tier,
-    _TIER_ORDER,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -52,23 +52,29 @@ def _make_registry(*aliases: str) -> dict:
 class TestSelectTier:
     def test_short_prompt_selects_fast(self):
         registry = _make_registry("fast", "balanced", "powerful")
-        with patch.object(router_module, "_REGISTRY", registry):
-            with patch("app.services.router.get_registry", return_value=registry):
-                chain = _select_tier(prompt_tokens=100, hint=None)
+        with (
+            patch.object(router_module, "_REGISTRY", registry),
+            patch("app.services.router.get_registry", return_value=registry),
+        ):
+            chain = _select_tier(prompt_tokens=100, hint=None)
         assert chain[0] == "fast"
 
     def test_medium_prompt_selects_balanced(self):
         registry = _make_registry("fast", "balanced", "powerful")
-        with patch.object(router_module, "_REGISTRY", registry):
-            with patch("app.services.router.get_registry", return_value=registry):
-                chain = _select_tier(prompt_tokens=1000, hint=None)
+        with (
+            patch.object(router_module, "_REGISTRY", registry),
+            patch("app.services.router.get_registry", return_value=registry),
+        ):
+            chain = _select_tier(prompt_tokens=1000, hint=None)
         assert chain[0] == "balanced"
 
     def test_long_prompt_selects_powerful(self):
         registry = _make_registry("fast", "balanced", "powerful")
-        with patch.object(router_module, "_REGISTRY", registry):
-            with patch("app.services.router.get_registry", return_value=registry):
-                chain = _select_tier(prompt_tokens=3000, hint=None)
+        with (
+            patch.object(router_module, "_REGISTRY", registry),
+            patch("app.services.router.get_registry", return_value=registry),
+        ):
+            chain = _select_tier(prompt_tokens=3000, hint=None)
         assert chain[0] == "powerful"
 
     def test_explicit_hint_overrides_auto(self):
@@ -148,9 +154,11 @@ class TestRoute:
             profile.provider.generate = AsyncMock(
                 side_effect=LLMProviderError("provider down")
             )
-        with patch("app.services.router.get_registry", return_value=registry):
-            with pytest.raises(LLMProviderError):
-                await router_module.route(
+        with (
+            patch("app.services.router.get_registry", return_value=registry),
+            pytest.raises(LLMProviderError),
+        ):
+            await router_module.route(
                     messages=[{"role": "user", "content": "hi"}],
                     temperature=0.7,
                     max_tokens=100,

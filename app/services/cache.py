@@ -40,7 +40,8 @@ def generate_cache_key(
 
 async def get_cached_response(key: str) -> str | None:
     try:
-        return await redis_client.get(key)
+        val = await redis_client.get(key)
+        return str(val) if val is not None else None
     except Exception:
         logger.warning("Redis GET failed for key %s – treating as cache miss", key)
         return None
