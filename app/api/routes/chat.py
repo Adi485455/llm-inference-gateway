@@ -1,17 +1,17 @@
 """
 Chat completion route — the heart of the gateway.
 
-Full request lifecycle
-──────────────────────
-1.  API-key auth (X-API-Key header, timing-safe compare).
-2.  Token pre-flight check → HTTP 429 if estimated tokens would exceed budget.
-3.  Redis cache lookup → return early on hit (sub-5 ms, no LLM call).
-4.  Bounded queue admission → HTTP 429 if queue is full (backpressure).
-5.  Multi-LLM router (with circuit breakers) → picks best tier, handles fallback.
-6.  asyncio.wait_for → enforces per-request deadline (HTTP 504 on timeout).
-7.  Token budget debit → exact debit using provider-reported token counts.
-8.  Cache the fresh response.
-9.  Record in-process + Prometheus telemetry, return JSON + rate-limit headers.
+Request lifecycle
+─────────────────
+1.  Authenticate (X-API-Key header, timing-safe compare).
+2.  Validate request (ChatRequest + messages).
+3.  Check Redis cache → return early on hit BEFORE reserving tokens.
+4.  Reserve estimated tokens (prompt + max_tokens) atomically in Redis.
+5.  Bounded queue admission → HTTP 429 if queue is full (backpressure).
+6.  Call model via multi-LLM router (with circuit breakers & deadline).
+7.  Settle tokens in `finally` against the exact same window key
+    (charge actual usage, or refund everything if no output was produced).
+8.  Cache fresh response, record telemetry, return JSON + rate-limit headers.
 """
 
 import asyncio
@@ -29,7 +29,11 @@ from app.core.prometheus_metrics import (
     update_queue_depth,
 )
 from app.core.queue import request_queue
-from app.core.rate_limiter import consume_tokens, preflight_check
+from app.core.rate_limiter import (
+    get_current_usage,
+    reserve_tokens,
+    settle_tokens,
+)
 from app.core.security import verify_api_key
 from app.core.token_counter import estimate_tokens_messages
 from app.schemas.chat import (
@@ -80,36 +84,16 @@ async def chat_completion(
     start = perf_counter()
     await metrics.increment("total_requests")
 
-    messages = request.to_messages()
-    estimated_tokens = estimate_tokens_messages(messages) + request.max_tokens
-
-    # ── 1. Token budget pre-flight ───────────────────────────────────────────
-    pre_rl = await preflight_check(api_key, estimated_tokens)
-    if not pre_rl.accepted:
-        await metrics.increment("rate_limited_requests")
-        RATE_LIMITED_COUNTER.inc()
-        REQUEST_COUNTER.labels(status="429", tier="rate_limit", cached="false").inc()
-        rl_info = RateLimitInfo(
-            limit=pre_rl.tokens_limit,
-            remaining=pre_rl.tokens_remaining,
-            reset_at=pre_rl.reset_at,
-            warning=True,
-        )
+    # ── 2. Validate canonical messages ──────────────────────────────────────
+    try:
+        messages = request.to_messages()
+    except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "token_budget_exceeded",
-                "message": (
-                    f"Token budget exhausted. "
-                    f"Used {pre_rl.tokens_used:,} / {pre_rl.tokens_limit:,} tokens. "
-                    f"Resets at Unix timestamp {pre_rl.reset_at}."
-                ),
-                "rate_limit": rl_info.model_dump(),
-            },
-            headers=_rl_headers(rl_info),
-        )
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
 
-    # ── 2. Redis cache lookup ────────────────────────────────────────────────
+    # ── 3. Check cache BEFORE reserving tokens ──────────────────────────────
     cache_key = generate_cache_key(
         model=request.model or "auto",
         messages=messages,
@@ -130,11 +114,12 @@ async def chat_completion(
             duration_seconds=elapsed,
         )
 
+        usage_rl = await get_current_usage(api_key)
         rl_info = RateLimitInfo(
-            limit=pre_rl.tokens_limit,
-            remaining=pre_rl.tokens_remaining,
-            reset_at=pre_rl.reset_at,
-            warning=pre_rl.warning,
+            limit=usage_rl.tokens_limit,
+            remaining=usage_rl.tokens_remaining,
+            reset_at=usage_rl.reset_at,
+            warning=usage_rl.warning,
         )
 
         logger.info("cache=HIT latency_ms=%.1f", elapsed_ms)
@@ -151,24 +136,55 @@ async def chat_completion(
 
     await metrics.increment("cache_misses")
 
-    # ── 3. Bounded queue admission ───────────────────────────────────────────
-    acquired = await request_queue.acquire()
-    update_queue_depth(request_queue.waiting)
-    if not acquired:
-        await metrics.increment("rejected_requests")
-        REQUEST_COUNTER.labels(status="429", tier="queue", cached="false").inc()
+    # ── 4. Reserve estimated prompt + max_tokens ────────────────────────────
+    estimated_tokens = estimate_tokens_messages(messages) + request.max_tokens
+    reservation = await reserve_tokens(api_key, estimated_tokens)
+    if not reservation.accepted:
+        await metrics.increment("rate_limited_requests")
+        RATE_LIMITED_COUNTER.inc()
+        REQUEST_COUNTER.labels(status="429", tier="rate_limit", cached="false").inc()
+        rl_info = RateLimitInfo(
+            limit=reservation.tokens_limit,
+            remaining=reservation.tokens_remaining,
+            reset_at=reservation.reset_at,
+            warning=True,
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=(
-                f"Gateway queue is full "
-                f"({request_queue.max_queue} requests already waiting). "
-                "Retry after a short delay."
-            ),
-            headers={"Retry-After": "2"},
+            detail={
+                "error": "token_budget_exceeded",
+                "message": (
+                    f"Token budget exhausted. "
+                    f"Used {reservation.tokens_used:,} / {reservation.tokens_limit:,} tokens. "
+                    f"Resets at Unix timestamp {reservation.reset_at}."
+                ),
+                "rate_limit": rl_info.model_dump(),
+            },
+            headers=_rl_headers(rl_info),
         )
 
+    # ── 5 & 6. Queue + Call model + 7. Settle in finally ────────────────────
+    actual_tokens = 0
+    final_rl = reservation
+    prov = None
+    result = None
+
     try:
-        # ── 4. Multi-LLM routing + inference ─────────────────────────────────
+        acquired = await request_queue.acquire()
+        update_queue_depth(request_queue.waiting)
+        if not acquired:
+            await metrics.increment("rejected_requests")
+            REQUEST_COUNTER.labels(status="429", tier="queue", cached="false").inc()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Gateway queue is full "
+                    f"({request_queue.max_queue} requests already waiting). "
+                    "Retry after a short delay."
+                ),
+                headers={"Retry-After": "2"},
+            )
+
         try:
             result = await asyncio.wait_for(
                 llm_route(
@@ -179,6 +195,12 @@ async def chat_completion(
                     http_client=getattr(raw_request.app.state, "http", None),
                 ),
                 timeout=settings.request_timeout_seconds,
+            )
+            prov = result.response
+            actual_tokens = (
+                prov.total_tokens
+                if prov.total_tokens is not None
+                else estimated_tokens
             )
         except asyncio.TimeoutError as exc:
             await metrics.increment("timeout_errors")
@@ -194,20 +216,13 @@ async def chat_completion(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=str(exc),
             ) from exc
-
+        finally:
+            request_queue.release()
+            update_queue_depth(request_queue.waiting)
     finally:
-        request_queue.release()
-        update_queue_depth(request_queue.waiting)
+        final_rl = await settle_tokens(reservation, actual_tokens)
 
-    prov = result.response
-
-    # ── 5. Exact token debit ─────────────────────────────────────────────────
-    actual_tokens = prov.total_tokens or estimated_tokens
-    delta = actual_tokens - estimated_tokens
-    final_rl = pre_rl
-
-    if delta > 0:
-        final_rl = await consume_tokens(api_key, delta)
+    assert prov is not None and result is not None
 
     rl_info = RateLimitInfo(
         limit=final_rl.tokens_limit,
@@ -216,10 +231,9 @@ async def chat_completion(
         warning=final_rl.warning,
     )
 
-    # ── 6. Cache the fresh response ──────────────────────────────────────────
+    # ── 8. Cache fresh response & record telemetry ──────────────────────────
     await set_cached_response(cache_key, prov.text)
 
-    # ── 7. Record telemetry ──────────────────────────────────────────────────
     elapsed = perf_counter() - start
     elapsed_ms = elapsed * 1000
     await metrics.record_latency(elapsed)
@@ -246,7 +260,6 @@ async def chat_completion(
         final_rl.pct_used * 100,
     )
 
-    # ── 8. Build response ────────────────────────────────────────────────────
     token_usage: TokenUsage | None = None
     if prov.prompt_tokens is not None:
         token_usage = TokenUsage(

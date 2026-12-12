@@ -15,8 +15,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import app.core.rate_limiter as rl_module
 from app.core.rate_limiter import (
     consume_tokens,
-    preflight_check,
     get_current_usage,
+    preflight_check,
+    reserve_tokens,
+    settle_tokens,
     RateLimitResult,
 )
 
@@ -132,3 +134,68 @@ class TestGetCurrentUsage:
             result = await get_current_usage("key")
         assert result.tokens_used == 0
         assert result.accepted is True
+
+
+class TestReserveAndSettle:
+    async def test_reserve_captures_key_and_reserved_tokens(self, mock_redis):
+        mock_redis.eval = AsyncMock(return_value=[500, 1, 86400])
+        with patch.object(rl_module, "redis_client", mock_redis):
+            res = await reserve_tokens("my-key", 500)
+        assert res.accepted is True
+        assert res.reserved_tokens == 500
+        assert res.failed_open is False
+        assert res.key.startswith("llm_gateway:rl:")
+
+    async def test_reserve_fail_open_marks_flag(self, mock_redis):
+        mock_redis.eval = AsyncMock(side_effect=Exception("Redis down"))
+        with patch.object(rl_module, "redis_client", mock_redis):
+            res = await reserve_tokens("my-key", 500)
+        assert res.accepted is True
+        assert res.failed_open is True
+
+    async def test_settle_skips_when_failed_open(self, mock_redis):
+        res = RateLimitResult(
+            accepted=True, tokens_used=0, tokens_limit=10000, reset_in_seconds=86400,
+            key="llm_gateway:rl:abc", reserved_tokens=500, failed_open=True,
+        )
+        with patch.object(rl_module, "redis_client", mock_redis):
+            settled = await settle_tokens(res, 100)
+        mock_redis.eval.assert_not_awaited()
+        assert settled is res
+
+    async def test_settle_refunds_full_amount_when_actual_is_zero(self, mock_redis):
+        mock_redis.eval = AsyncMock(return_value=0)
+        res = RateLimitResult(
+            accepted=True, tokens_used=500, tokens_limit=10000, reset_in_seconds=86400,
+            key="llm_gateway:rl:abc", reserved_tokens=500, failed_open=False,
+        )
+        with patch.object(rl_module, "redis_client", mock_redis):
+            settled = await settle_tokens(res, 0)
+        # ARGV[1] = reserved - actual = 500 - 0 = 500
+        call_args = mock_redis.eval.call_args[0]
+        assert call_args[2] == "llm_gateway:rl:abc"
+        assert call_args[3] == 500
+        assert settled.tokens_used == 0
+
+    async def test_settle_partial_refund_when_actual_less_than_reserved(self, mock_redis):
+        mock_redis.eval = AsyncMock(return_value=120)
+        res = RateLimitResult(
+            accepted=True, tokens_used=500, tokens_limit=10000, reset_in_seconds=86400,
+            key="llm_gateway:rl:abc", reserved_tokens=500, failed_open=False,
+        )
+        with patch.object(rl_module, "redis_client", mock_redis):
+            settled = await settle_tokens(res, 120)
+        # ARGV[1] = 500 - 120 = 380
+        assert mock_redis.eval.call_args[0][3] == 380
+        assert settled.tokens_used == 120
+        assert settled.tokens_remaining == 10000 - 120
+
+    async def test_settle_skips_redis_when_exact_match(self, mock_redis):
+        res = RateLimitResult(
+            accepted=True, tokens_used=500, tokens_limit=10000, reset_in_seconds=86400,
+            key="llm_gateway:rl:abc", reserved_tokens=500, failed_open=False,
+        )
+        with patch.object(rl_module, "redis_client", mock_redis):
+            settled = await settle_tokens(res, 500)
+        mock_redis.eval.assert_not_awaited()
+        assert settled is res

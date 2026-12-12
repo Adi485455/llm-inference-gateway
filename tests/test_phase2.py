@@ -85,11 +85,11 @@ class TestPrometheusMetricsEndpoint:
             fallback_count=0,
         )
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
             patch("app.api.routes.chat.request_queue") as mock_q,
             patch("app.api.routes.chat.llm_route", AsyncMock(return_value=routing_res)),
-            patch("app.api.routes.chat.consume_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.set_cached_response", AsyncMock()),
         ):
             mock_q.acquire = AsyncMock(return_value=True)

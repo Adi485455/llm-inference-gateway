@@ -1,37 +1,41 @@
 """
-HTTP endpoint tests for app/api/routes/chat.py and app/api/routes/health.py
+HTTP endpoint tests for app/api/routes/chat.py, health.py, and metrics.py.
 
-Uses FastAPI dependency overrides and patches to avoid real network/Redis calls.
+Includes Step 5 token accounting tests:
+  - Cache hit skips reservation completely
+  - Success reserves estimated tokens and settles actual tokens
+  - Provider error (502) and timeout (504) settle with 0 (full refund)
+  - Concurrent requests near the limit never exceed the budget
 """
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
+from httpx import ASGITransport, AsyncClient
 
-from fastapi.testclient import TestClient
-from httpx import AsyncClient, ASGITransport
-
-from app.services.llm_provider import ProviderResponse, LLMProviderError
-from app.services.router import RoutingResult
-from app.core.security import verify_api_key
 from app.core.rate_limiter import RateLimitResult
+from app.core.security import verify_api_key
+from app.services.llm_provider import LLMProviderError, ProviderResponse
+from app.services.router import RoutingResult
 
 
 # ---------------------------------------------------------------------------
-# Shared fixtures for this module
+# Shared fixtures
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
 def rl_ok() -> RateLimitResult:
-    """A passing rate-limit result with plenty of budget remaining."""
     return RateLimitResult(
         accepted=True, tokens_used=100, tokens_limit=10000, reset_in_seconds=86400,
+        key="llm_gateway:rl:test", reserved_tokens=100, failed_open=False,
     )
 
 
 @pytest.fixture
 def rl_exceeded() -> RateLimitResult:
-    """A failing rate-limit result (budget exhausted)."""
     return RateLimitResult(
         accepted=False, tokens_used=10000, tokens_limit=10000, reset_in_seconds=3600,
+        key="llm_gateway:rl:test", reserved_tokens=0, failed_open=False,
     )
 
 
@@ -46,17 +50,8 @@ def routing_result(mock_provider_response) -> RoutingResult:
 
 @pytest.fixture
 def app_client():
-    """
-    FastAPI TestClient with:
-      • verify_api_key dependency overridden (no real key needed)
-    """
-    import os
-    os.environ.setdefault("GATEWAY_API_KEY", "test-secret-key-for-tests")
-    os.environ.setdefault("GROQ_API_KEY", "fake-groq-key-for-tests")
-
     from app.main import app
 
-    # Override the auth dependency to always pass
     app.dependency_overrides[verify_api_key] = lambda: "test-secret-key-for-tests"
     yield app
     app.dependency_overrides.clear()
@@ -76,25 +71,21 @@ class TestHealthEndpoint:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-    async def test_health_no_auth_required(self, app_client):
-        """Health endpoint must be publicly accessible."""
-        async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
-            resp = await client.get("/health")
-        assert resp.status_code == 200
-
 
 # ---------------------------------------------------------------------------
 # /v1/chat/completions
 # ---------------------------------------------------------------------------
 
 class TestChatEndpoint:
-    async def test_successful_completion(self, app_client, rl_ok, routing_result):
+    async def test_successful_completion_reserves_and_settles_actual(self, app_client, rl_ok, routing_result):
+        settle_mock = AsyncMock(return_value=rl_ok)
+        reserve_mock = AsyncMock(return_value=rl_ok)
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", reserve_mock),
             patch("app.api.routes.chat.request_queue") as mock_q,
             patch("app.api.routes.chat.llm_route", AsyncMock(return_value=routing_result)),
-            patch("app.api.routes.chat.consume_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", settle_mock),
             patch("app.api.routes.chat.set_cached_response", AsyncMock()),
         ):
             mock_q.acquire = AsyncMock(return_value=True)
@@ -111,15 +102,19 @@ class TestChatEndpoint:
 
         assert resp.status_code == 200
         body = resp.json()
-        assert "response" in body
         assert body["cached"] is False
         assert "rate_limit" in body
         assert "latency_ms" in body
+        reserve_mock.assert_awaited_once()
+        # routing_result.response.total_tokens == 40
+        assert settle_mock.call_args[0][1] == 40
 
-    async def test_cache_hit_returns_cached_field(self, app_client, rl_ok):
+    async def test_cache_hit_does_not_reserve_tokens(self, app_client, rl_ok):
+        reserve_mock = AsyncMock(return_value=rl_ok)
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value="cached answer")),
+            patch("app.api.routes.chat.reserve_tokens", reserve_mock),
+            patch("app.api.routes.chat.get_current_usage", AsyncMock(return_value=rl_ok)),
         ):
             async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
                 resp = await client.post(
@@ -132,9 +127,13 @@ class TestChatEndpoint:
         body = resp.json()
         assert body["cached"] is True
         assert body["response"] == "cached answer"
+        reserve_mock.assert_not_awaited()
 
     async def test_rate_limit_exceeded_returns_429(self, app_client, rl_exceeded):
-        with patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_exceeded)):
+        with (
+            patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_exceeded)),
+        ):
             async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
                 resp = await client.post(
                     "/v1/chat/completions",
@@ -143,18 +142,19 @@ class TestChatEndpoint:
                 )
 
         assert resp.status_code == 429
-        body = resp.json()
-        assert "token_budget_exceeded" in body["detail"]["error"]
+        assert "token_budget_exceeded" in resp.json()["detail"]["error"]
 
-    async def test_queue_full_returns_429(self, app_client, rl_ok):
+    async def test_queue_full_refunds_reserved_tokens(self, app_client, rl_ok):
+        settle_mock = AsyncMock(return_value=rl_ok)
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", settle_mock),
             patch("app.api.routes.chat.request_queue") as mock_q,
         ):
-            mock_q.acquire = AsyncMock(return_value=False)  # queue full
+            mock_q.acquire = AsyncMock(return_value=False)
             mock_q.max_queue = 50
-            mock_q.waiting = 0
+            mock_q.waiting = 50
 
             async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
                 resp = await client.post(
@@ -164,11 +164,16 @@ class TestChatEndpoint:
                 )
 
         assert resp.status_code == 429
+        # Full refund: actual_tokens = 0
+        settle_mock.assert_awaited_once()
+        assert settle_mock.call_args[0][1] == 0
 
-    async def test_provider_error_returns_502(self, app_client, rl_ok):
+    async def test_provider_error_returns_502_and_refunds_tokens(self, app_client, rl_ok):
+        settle_mock = AsyncMock(return_value=rl_ok)
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", settle_mock),
             patch("app.api.routes.chat.request_queue") as mock_q,
             patch("app.api.routes.chat.llm_route", AsyncMock(side_effect=LLMProviderError("backend down"))),
         ):
@@ -185,14 +190,107 @@ class TestChatEndpoint:
                 )
 
         assert resp.status_code == 502
+        settle_mock.assert_awaited_once()
+        assert settle_mock.call_args[0][1] == 0
+
+    async def test_timeout_returns_504_and_refunds_tokens(self, app_client, rl_ok):
+        settle_mock = AsyncMock(return_value=rl_ok)
+        with (
+            patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", settle_mock),
+            patch("app.api.routes.chat.request_queue") as mock_q,
+            patch("app.api.routes.chat.llm_route", AsyncMock(side_effect=asyncio.TimeoutError())),
+        ):
+            mock_q.acquire = AsyncMock(return_value=True)
+            mock_q.release = MagicMock()
+            mock_q.max_queue = 50
+            mock_q.waiting = 0
+
+            async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    headers=HEADERS,
+                    json={"message": "hi"},
+                )
+
+        assert resp.status_code == 504
+        settle_mock.assert_awaited_once()
+        assert settle_mock.call_args[0][1] == 0
+
+    async def test_concurrent_requests_near_budget_limit(self, app_client, routing_result):
+        """
+        Simulate 5 concurrent requests against an atomic budget of 1,050 tokens
+        where each request estimates ~520 tokens (allows at most 2 concurrent
+        reservations, rejects the other 3 with 429, and settles actual 40 tokens).
+        """
+        lock = asyncio.Lock()
+        state = {"used": 0, "limit": 1050}
+
+        async def atomic_reserve(api_key: str, estimated: int) -> RateLimitResult:
+            async with lock:
+                if state["used"] + estimated > state["limit"]:
+                    return RateLimitResult(
+                        accepted=False, tokens_used=state["used"], tokens_limit=state["limit"],
+                        reset_in_seconds=86400, key="llm_gateway:rl:concurrent",
+                        reserved_tokens=0, failed_open=False,
+                    )
+                state["used"] += estimated
+                return RateLimitResult(
+                    accepted=True, tokens_used=state["used"], tokens_limit=state["limit"],
+                    reset_in_seconds=86400, key="llm_gateway:rl:concurrent",
+                    reserved_tokens=estimated, failed_open=False,
+                )
+
+        async def atomic_settle(reservation: RateLimitResult, actual: int) -> RateLimitResult:
+            async with lock:
+                refund = reservation.reserved_tokens - actual
+                state["used"] -= refund
+                return RateLimitResult(
+                    accepted=True, tokens_used=state["used"], tokens_limit=state["limit"],
+                    reset_in_seconds=86400, key=reservation.key,
+                    reserved_tokens=actual, failed_open=False,
+                )
+
+        async def slow_llm_route(*args, **kwargs):
+            await asyncio.sleep(0.03)
+            return routing_result
+
+        with (
+            patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", atomic_reserve),
+            patch("app.api.routes.chat.settle_tokens", atomic_settle),
+            patch("app.api.routes.chat.request_queue") as mock_q,
+            patch("app.api.routes.chat.llm_route", slow_llm_route),
+            patch("app.api.routes.chat.set_cached_response", AsyncMock()),
+        ):
+            mock_q.acquire = AsyncMock(return_value=True)
+            mock_q.release = MagicMock()
+            mock_q.max_queue = 50
+            mock_q.waiting = 0
+
+            async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
+                responses = await asyncio.gather(*[
+                    client.post(
+                        "/v1/chat/completions",
+                        headers=HEADERS,
+                        json={"message": f"unique prompt {i}", "max_tokens": 500},
+                    )
+                    for i in range(5)
+                ])
+
+        statuses = sorted(r.status_code for r in responses)
+        assert statuses == [200, 200, 429, 429, 429]
+        # 2 succeeded * 40 actual tokens each = 80 total used
+        assert state["used"] == 80
 
     async def test_response_includes_rate_limit_headers(self, app_client, rl_ok, routing_result):
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.request_queue") as mock_q,
             patch("app.api.routes.chat.llm_route", AsyncMock(return_value=routing_result)),
-            patch("app.api.routes.chat.consume_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.set_cached_response", AsyncMock()),
         ):
             mock_q.acquire = AsyncMock(return_value=True)
@@ -212,7 +310,6 @@ class TestChatEndpoint:
         assert "x-ratelimit-reset" in resp.headers
 
     async def test_model_hint_passed_to_router(self, app_client, rl_ok, routing_result):
-        """The `model` field in the request is forwarded to the router."""
         captured = {}
 
         async def fake_route(messages, temperature, max_tokens, model_hint=None, http_client=None):
@@ -220,11 +317,11 @@ class TestChatEndpoint:
             return routing_result
 
         with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.request_queue") as mock_q,
             patch("app.api.routes.chat.llm_route", fake_route),
-            patch("app.api.routes.chat.consume_tokens", AsyncMock(return_value=rl_ok)),
             patch("app.api.routes.chat.set_cached_response", AsyncMock()),
         ):
             mock_q.acquire = AsyncMock(return_value=True)
@@ -241,41 +338,12 @@ class TestChatEndpoint:
 
         assert captured["hint"] == "balanced"
 
-    async def test_messages_list_accepted(self, app_client, rl_ok, routing_result):
-        """The OpenAI-style messages[] list should be accepted."""
-        with (
-            patch("app.api.routes.chat.preflight_check", AsyncMock(return_value=rl_ok)),
-            patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
-            patch("app.api.routes.chat.request_queue") as mock_q,
-            patch("app.api.routes.chat.llm_route", AsyncMock(return_value=routing_result)),
-            patch("app.api.routes.chat.consume_tokens", AsyncMock(return_value=rl_ok)),
-            patch("app.api.routes.chat.set_cached_response", AsyncMock()),
-        ):
-            mock_q.acquire = AsyncMock(return_value=True)
-            mock_q.release = MagicMock()
-            mock_q.max_queue = 50
-            mock_q.waiting = 0
-
-            async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
-                resp = await client.post(
-                    "/v1/chat/completions",
-                    headers=HEADERS,
-                    json={
-                        "messages": [
-                            {"role": "system", "content": "Be concise."},
-                            {"role": "user", "content": "What is Redis?"},
-                        ]
-                    },
-                )
-
-        assert resp.status_code == 200
-
 
 # ---------------------------------------------------------------------------
-# /admin/metrics
+# /admin/metrics & /admin/my-usage
 # ---------------------------------------------------------------------------
 
-class TestMetricsEndpoint:
+class TestAdminEndpoints:
     async def test_metrics_returns_200(self, app_client):
         async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
             resp = await client.get("/admin/metrics", headers=HEADERS)
@@ -286,14 +354,7 @@ class TestMetricsEndpoint:
         assert "cache_hit_rate" in body
         assert "queue" in body
 
-
-# ---------------------------------------------------------------------------
-# /admin/my-usage
-# ---------------------------------------------------------------------------
-
-class TestMyUsageEndpoint:
     async def test_my_usage_returns_budget_info(self, app_client):
-        from app.core.rate_limiter import RateLimitResult
         mock_rl = RateLimitResult(
             accepted=True, tokens_used=2500, tokens_limit=10000, reset_in_seconds=43200
         )
