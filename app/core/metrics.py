@@ -10,17 +10,18 @@ Tracks:
 
 import asyncio
 import logging
-from collections import Counter
+from collections import Counter, deque
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
 class GatewayMetrics:
-    def __init__(self) -> None:
+    def __init__(self, max_samples: int = 10_000) -> None:
         self._lock = asyncio.Lock()
         self._counters: Counter = Counter()
-        self._latency_samples: list[float] = []
+        # Bounded ring buffer: percentiles describe the most recent 10,000 requests
+        self._latency_samples: deque[float] = deque(maxlen=max_samples)
 
     # ------------------------------------------------------------------
     # Writers
