@@ -15,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.rate_limiter import RateLimitResult
 from app.core.security import verify_api_key
-from app.services.llm_provider import LLMProviderError
+from app.services.llm_provider import LLMProviderError, ProviderResponse
 from app.services.router import RoutingResult
 
 # ---------------------------------------------------------------------------
@@ -216,6 +216,108 @@ class TestChatEndpoint:
         assert resp.status_code == 504
         settle_mock.assert_awaited_once()
         assert settle_mock.call_args[0][1] == 0
+
+    async def test_cancellation_or_disconnect_still_settles_reservation(self, app_client, rl_ok):
+        """Real asyncio task cancellation (e.g. client disconnect) must still settle with 0 (refund)."""
+        from fastapi import Response as FastAPIResponse
+        from starlette.requests import Request as StarletteRequest
+
+        from app.api.routes.chat import chat_completion
+        from app.schemas.chat import ChatRequest
+
+        settled_calls: list[int] = []
+        started = asyncio.Event()
+
+        async def slow_route(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(5.0)
+            return None  # pragma: no cover
+
+        async def slow_settle(reservation, actual):
+            # Yield once to prove asyncio.shield lets settlement finish even after cancel
+            await asyncio.sleep(0.01)
+            settled_calls.append(actual)
+            return rl_ok
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [],
+            "app": app_client,
+        }
+        raw_req = StarletteRequest(scope)
+        resp_obj = FastAPIResponse()
+
+        with (
+            patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", slow_settle),
+            patch("app.api.routes.chat.request_queue") as mock_q,
+            patch("app.api.routes.chat.llm_route", slow_route),
+        ):
+            mock_q.acquire = AsyncMock(return_value=True)
+            mock_q.release = MagicMock()
+            mock_q.max_queue = 50
+            mock_q.waiting = 0
+
+            task = asyncio.create_task(
+                chat_completion(
+                    request=ChatRequest(message="hi"),
+                    raw_request=raw_req,
+                    response=resp_obj,
+                    api_key="test-secret-key-for-tests",
+                )
+            )
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        # Give shielded settlement task a tick to finish if needed
+        await asyncio.sleep(0.02)
+        assert settled_calls == [0]
+        mock_q.release.assert_called_once()
+
+    async def test_missing_usage_charges_estimate_not_zero(self, app_client, rl_ok):
+        """Successful response with usage=None (or total_tokens=0) must charge an estimate, never 0."""
+        settle_mock = AsyncMock(return_value=rl_ok)
+        no_usage_resp = RoutingResult(
+            response=ProviderResponse(
+                text="This is a generated answer of reasonable length.",
+                model="llama3-8b-8192",
+                prompt_tokens=None,
+                completion_tokens=None,
+                total_tokens=None,
+            ),
+            tier_used="fast",
+            fallback_count=0,
+        )
+
+        with (
+            patch("app.api.routes.chat.get_cached_response", AsyncMock(return_value=None)),
+            patch("app.api.routes.chat.reserve_tokens", AsyncMock(return_value=rl_ok)),
+            patch("app.api.routes.chat.settle_tokens", settle_mock),
+            patch("app.api.routes.chat.request_queue") as mock_q,
+            patch("app.api.routes.chat.llm_route", AsyncMock(return_value=no_usage_resp)),
+            patch("app.api.routes.chat.set_cached_response", AsyncMock()),
+        ):
+            mock_q.acquire = AsyncMock(return_value=True)
+            mock_q.release = MagicMock()
+            mock_q.max_queue = 50
+            mock_q.waiting = 0
+
+            async with AsyncClient(transport=ASGITransport(app=app_client), base_url="http://test") as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    headers=HEADERS,
+                    json={"message": "Explain token estimation briefly."},
+                )
+
+        assert resp.status_code == 200
+        settle_mock.assert_awaited_once()
+        charged = settle_mock.call_args[0][1]
+        assert charged > 0
 
     async def test_concurrent_requests_near_budget_limit(self, app_client, routing_result):
         """

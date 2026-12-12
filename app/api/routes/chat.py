@@ -35,7 +35,7 @@ from app.core.rate_limiter import (
     settle_tokens,
 )
 from app.core.security import verify_api_key
-from app.core.token_counter import estimate_tokens_messages
+from app.core.token_counter import estimate_tokens_messages, estimate_tokens_text
 from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
@@ -197,11 +197,14 @@ async def chat_completion(
                 timeout=settings.request_timeout_seconds,
             )
             prov = result.response
-            actual_tokens = (
-                prov.total_tokens
-                if prov.total_tokens is not None
-                else estimated_tokens
-            )
+            if prov.total_tokens and prov.total_tokens > 0:
+                actual_tokens = prov.total_tokens
+            elif prov.prompt_tokens and prov.completion_tokens:
+                actual_tokens = prov.prompt_tokens + prov.completion_tokens
+            else:
+                actual_tokens = estimate_tokens_messages(messages) + estimate_tokens_text(
+                    prov.text
+                )
         except TimeoutError as exc:
             await metrics.increment("timeout_errors")
             REQUEST_COUNTER.labels(status="504", tier="router", cached="false").inc()
@@ -220,7 +223,9 @@ async def chat_completion(
             request_queue.release()
             update_queue_depth(request_queue.waiting)
     finally:
-        final_rl = await settle_tokens(reservation, actual_tokens)
+        # Shield settlement so a client disconnect / second CancelledError
+        # cannot abort the Redis refund/charge in flight.
+        final_rl = await asyncio.shield(settle_tokens(reservation, actual_tokens))
 
     assert prov is not None and result is not None
 
