@@ -3,12 +3,16 @@ Multi-LLM Router — cost-aware model selection with circuit breakers,
 per-tenant allowed_tiers filtering, and automatic fallback.
 """
 
+import asyncio
+import contextlib
 import logging
+import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import httpx
 
-from app.core.circuit_breaker import get_breaker
+from app.core.circuit_breaker import CircuitBreaker, get_breaker
 from app.core.config import settings
 from app.core.prometheus_metrics import FALLBACK_COUNTER, update_circuit_breaker
 from app.core.token_counter import estimate_tokens_messages
@@ -16,6 +20,7 @@ from app.services.llm_provider import (
     GroqProvider,
     LLMProviderError,
     ProviderResponse,
+    StreamEvent,
     vLLMProvider,
 )
 
@@ -226,3 +231,103 @@ async def route(
     raise LLMProviderError(
         f"All {len(chain)} provider(s) failed or skipped. Last error: {last_error}"
     )
+
+
+@dataclass
+class StreamSession:
+    """
+    Holds an opened upstream stream whose first event has already been received.
+    Failover is complete once StreamSession is returned.
+    """
+    tier_used: str
+    model_id: str
+    first_event: StreamEvent
+    stream: AsyncIterator[StreamEvent]
+    breaker: CircuitBreaker
+    fallback_count: int
+
+
+async def route_stream(
+    messages: list[dict],
+    temperature: float,
+    max_tokens: int,
+    deadline: float,
+    model_hint: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    allowed_tiers: list[str] | None = None,
+) -> StreamSession:
+    """
+    Open a streaming response, failing over ONLY before the first chunk arrives.
+    Applies the single overall `deadline` (monotonic timestamp).
+    """
+    registry = get_registry()
+    prompt_tokens = estimate_tokens_messages(messages)
+    chain = _select_tier(prompt_tokens, model_hint, allowed_tiers=allowed_tiers)
+
+    if not chain:
+        raise LLMProviderError("No allowed model tiers available for this tenant")
+
+    last_error: LLMProviderError | None = None
+    attempts_failed = 0
+    first_tier = chain[0]
+
+    for alias in chain:
+        profile = registry[alias]
+        breaker = get_breaker(alias)
+
+        if not await breaker.can_attempt():
+            update_circuit_breaker(alias, True)
+            attempts_failed += 1
+            last_error = LLMProviderError(f"Circuit breaker open for tier={alias}")
+            continue
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Overall request deadline exceeded before stream started")
+
+        stream_iter = profile.provider.generate_stream(
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            client=http_client,
+        )
+        try:
+            first_event = await asyncio.wait_for(anext(stream_iter), timeout=remaining)
+            if attempts_failed > 0:
+                FALLBACK_COUNTER.labels(from_tier=first_tier, to_tier=alias).inc()
+            return StreamSession(
+                tier_used=alias,
+                model_id=profile.model_id,
+                first_event=first_event,
+                stream=stream_iter,
+                breaker=breaker,
+                fallback_count=attempts_failed,
+            )
+        except TimeoutError:
+            await _safe_aclose(stream_iter)
+            await breaker.record_failure()
+            update_circuit_breaker(alias, breaker.is_open)
+            raise
+        except StopAsyncIteration:
+            await _safe_aclose(stream_iter)
+            await breaker.record_failure()
+            update_circuit_breaker(alias, breaker.is_open)
+            attempts_failed += 1
+            last_error = LLMProviderError(f"Upstream stream closed without data on tier={alias}")
+        except LLMProviderError as exc:
+            await _safe_aclose(stream_iter)
+            await breaker.record_failure()
+            update_circuit_breaker(alias, breaker.is_open)
+            attempts_failed += 1
+            last_error = exc
+
+    raise LLMProviderError(
+        f"All {len(chain)} provider(s) failed or skipped. Last error: {last_error}"
+    )
+
+
+async def _safe_aclose(stream_iter: AsyncIterator[StreamEvent]) -> None:
+    aclose = getattr(stream_iter, "aclose", None)
+    if aclose is not None:
+        with contextlib.suppress(Exception):
+            await aclose()

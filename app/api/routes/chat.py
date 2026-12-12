@@ -1,23 +1,19 @@
 """
 Chat completion route — the heart of the gateway.
 
-Request lifecycle
-─────────────────
-1.  Authenticate (per-tenant X-API-Key in Redis, never fails open).
-2.  Validate request & check tenant tier permissions.
-3.  Check tenant-scoped Redis cache → return early on hit BEFORE reserving.
-4.  Reserve estimated tokens (prompt + max_tokens) under tenant budget.
-5.  Bounded queue admission → HTTP 429 if queue is full.
-6.  Call model via multi-LLM router (filtered by tenant.allowed_tiers).
-7.  Settle tokens in `finally` (shielded from cancellation/disconnect).
-8.  Cache fresh response under tenant key, record telemetry, return JSON.
+Supports both standard JSON (`stream=False`) and Server-Sent Events (`stream=True`).
 """
 
 import asyncio
+import json
 import logging
+import time
+from collections.abc import AsyncIterator
 from time import perf_counter
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.core.config import settings
 from app.core.metrics import metrics
@@ -25,10 +21,12 @@ from app.core.prometheus_metrics import (
     RATE_LIMITED_COUNTER,
     REQUEST_COUNTER,
     record_request,
+    update_circuit_breaker,
     update_queue_depth,
 )
 from app.core.queue import request_queue
 from app.core.rate_limiter import (
+    RateLimitResult,
     get_current_usage,
     reserve_tokens,
     settle_tokens,
@@ -46,14 +44,23 @@ from app.services.cache import (
     get_cached_response,
     set_cached_response,
 )
-from app.services.llm_provider import LLMProviderError
-from app.services.router import route as llm_route
+from app.services.llm_provider import LLMProviderError, StreamEvent
+from app.services.router import (
+    StreamSession,
+    _safe_aclose,
+)
+from app.services.router import (
+    route as llm_route,
+)
+from app.services.router import (
+    route_stream as llm_route_stream,
+)
 
 router = APIRouter(prefix="/v1", tags=["Chat"])
 logger = logging.getLogger(__name__)
 
 
-def _rl_headers(rl: RateLimitInfo) -> dict:
+def _rl_headers(rl: RateLimitInfo) -> dict[str, str]:
     """Build the standard X-RateLimit-* response headers."""
     h = {
         "X-RateLimit-Limit": str(rl.limit),
@@ -65,13 +72,27 @@ def _rl_headers(rl: RateLimitInfo) -> dict:
     return h
 
 
+def _compute_actual_tokens(
+    messages: list[dict],
+    output_text: str,
+    total_tokens: int | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+) -> int:
+    if total_tokens and total_tokens > 0:
+        return total_tokens
+    if prompt_tokens and completion_tokens:
+        return prompt_tokens + completion_tokens
+    return estimate_tokens_messages(messages) + estimate_tokens_text(output_text)
+
+
 @router.post(
     "/chat/completions",
     response_model=ChatResponse,
     summary="Generate an LLM completion",
     response_description=(
-        "The model's generated text with latency, cache status, "
-        "token usage, and rate-limit budget info."
+        "The model's generated text (or SSE stream when stream=true) with latency, "
+        "cache status, token usage, and rate-limit budget info."
     ),
 )
 async def chat_completion(
@@ -79,7 +100,7 @@ async def chat_completion(
     raw_request: Request,
     response: Response,
     tenant: TenantContext = Depends(verify_api_key),
-) -> ChatResponse:
+) -> Response | ChatResponse:
     start = perf_counter()
     await metrics.increment("total_requests")
 
@@ -136,9 +157,32 @@ async def chat_completion(
             warning=usage_rl.warning,
         )
 
-        logger.info("tenant=%s cache=HIT latency_ms=%.1f", tenant.tenant_id, elapsed_ms)
-        response.headers.update(_rl_headers(rl_info))
+        logger.info("tenant=%s cache=HIT stream=%s latency_ms=%.1f", tenant.tenant_id, request.stream, elapsed_ms)
 
+        if request.stream:
+            async def replay_sse() -> AsyncIterator[str]:
+                chunk = {
+                    "id": "cached",
+                    "object": "chat.completion.chunk",
+                    "model": "cached",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": cached},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                replay_sse(),
+                media_type="text/event-stream",
+                headers=_rl_headers(rl_info),
+            )
+
+        response.headers.update(_rl_headers(rl_info))
         return ChatResponse(
             model="cached",
             tier_used="cache",
@@ -181,7 +225,22 @@ async def chat_completion(
             headers=_rl_headers(rl_info),
         )
 
-    # ── 5 & 6. Queue + Call model + 7. Settle in finally ────────────────────
+    http_client = getattr(raw_request.app.state, "http", None)
+
+    # ── Streaming branch ────────────────────────────────────────────────────
+    if request.stream:
+        return await _handle_streaming(
+            request=request,
+            tenant=tenant,
+            messages=messages,
+            reservation=reservation,
+            cache_key=cache_key,
+            skip_cache=skip_cache,
+            http_client=http_client,
+            start=start,
+        )
+
+    # ── Standard non-streaming branch ───────────────────────────────────────
     actual_tokens = 0
     final_rl = reservation
     prov = None
@@ -210,20 +269,19 @@ async def chat_completion(
                     temperature=request.temperature,
                     max_tokens=request.max_tokens,
                     model_hint=request.model,
-                    http_client=getattr(raw_request.app.state, "http", None),
+                    http_client=http_client,
                     allowed_tiers=tenant.allowed_tiers or None,
                 ),
                 timeout=settings.request_timeout_seconds,
             )
             prov = result.response
-            if prov.total_tokens and prov.total_tokens > 0:
-                actual_tokens = prov.total_tokens
-            elif prov.prompt_tokens and prov.completion_tokens:
-                actual_tokens = prov.prompt_tokens + prov.completion_tokens
-            else:
-                actual_tokens = estimate_tokens_messages(messages) + estimate_tokens_text(
-                    prov.text
-                )
+            actual_tokens = _compute_actual_tokens(
+                messages=messages,
+                output_text=prov.text,
+                total_tokens=prov.total_tokens,
+                prompt_tokens=prov.prompt_tokens,
+                completion_tokens=prov.completion_tokens,
+            )
         except TimeoutError as exc:
             await metrics.increment("timeout_errors")
             REQUEST_COUNTER.labels(status="504", tier="router", cached="false").inc()
@@ -253,7 +311,6 @@ async def chat_completion(
         warning=final_rl.warning,
     )
 
-    # ── 8. Cache fresh response & record telemetry ──────────────────────────
     if not skip_cache:
         await set_cached_response(cache_key, prov.text)
 
@@ -302,4 +359,199 @@ async def chat_completion(
         latency_ms=round(elapsed_ms, 2),
         tokens=token_usage,
         rate_limit=rl_info,
+    )
+
+
+async def _handle_streaming(
+    request: ChatRequest,
+    tenant: TenantContext,
+    messages: list[dict],
+    reservation: RateLimitResult,
+    cache_key: str,
+    skip_cache: bool,
+    http_client,
+    start: float,
+) -> StreamingResponse:
+    """
+    Open the upstream stream and pull the first chunk BEFORE returning
+    StreamingResponse so early failures return HTTP 502 / 504.
+    Holds queue slot until stream finishes or disconnects, and settles tokens
+    even if the client disconnects before the generator is iterated.
+    """
+    acquired = await request_queue.acquire()
+    update_queue_depth(request_queue.waiting)
+    if not acquired:
+        await asyncio.shield(settle_tokens(reservation, 0))
+        await metrics.increment("rejected_requests")
+        REQUEST_COUNTER.labels(status="429", tier="queue", cached="false").inc()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"Gateway queue is full "
+                f"({request_queue.max_queue} requests already waiting). "
+                "Retry after a short delay."
+            ),
+            headers={"Retry-After": "2"},
+        )
+
+    deadline = time.monotonic() + settings.request_timeout_seconds
+    session: StreamSession | None = None
+
+    try:
+        session = await llm_route_stream(
+            messages=messages,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            deadline=deadline,
+            model_hint=request.model,
+            http_client=http_client,
+            allowed_tiers=tenant.allowed_tiers or None,
+        )
+    except TimeoutError as exc:
+        request_queue.release()
+        update_queue_depth(request_queue.waiting)
+        await asyncio.shield(settle_tokens(reservation, 0))
+        await metrics.increment("timeout_errors")
+        REQUEST_COUNTER.labels(status="504", tier="router", cached="false").inc()
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="LLM backend did not respond within the deadline.",
+        ) from exc
+    except LLMProviderError as exc:
+        request_queue.release()
+        update_queue_depth(request_queue.waiting)
+        await asyncio.shield(settle_tokens(reservation, 0))
+        await metrics.increment("provider_errors")
+        REQUEST_COUNTER.labels(status="502", tier="router", cached="false").inc()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+    except BaseException:
+        request_queue.release()
+        update_queue_depth(request_queue.waiting)
+        await asyncio.shield(settle_tokens(reservation, 0))
+        raise
+
+    assert session is not None
+    actual_tokens = 0
+    cleaned_up = False
+
+    async def cleanup() -> None:
+        nonlocal cleaned_up
+        if cleaned_up:
+            return
+        cleaned_up = True
+        await _safe_aclose(session.stream)
+        request_queue.release()
+        update_queue_depth(request_queue.waiting)
+        await asyncio.shield(settle_tokens(reservation, actual_tokens))
+
+    async def event_stream() -> AsyncIterator[str]:
+        nonlocal actual_tokens
+        accumulated: list[str] = []
+        usage_data: dict | None = None
+        saw_done = False
+        stream_failed = False
+
+        def _process_event(ev: StreamEvent) -> str | None:
+            nonlocal saw_done, usage_data
+            if ev.done:
+                saw_done = True
+                return "data: [DONE]\n\n"
+            if ev.content:
+                accumulated.append(ev.content)
+            if ev.usage:
+                usage_data = ev.usage
+            return f"data: {ev.raw_data}\n\n"
+
+        try:
+            first_out = _process_event(session.first_event)
+            if first_out is not None:
+                yield first_out
+
+            while not saw_done:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Overall stream deadline exceeded")
+                try:
+                    ev = await asyncio.wait_for(anext(session.stream), timeout=remaining)
+                except StopAsyncIteration:
+                    # Upstream closed without sending [DONE]
+                    stream_failed = True
+                    err = {"error": "Upstream stream ended before [DONE]"}
+                    yield f"event: error\ndata: {json.dumps(err)}\n\n"
+                    break
+
+                out = _process_event(ev)
+                if out is not None:
+                    yield out
+
+        except TimeoutError:
+            stream_failed = True
+            await session.breaker.record_failure()
+            update_circuit_breaker(session.tier_used, session.breaker.is_open)
+            await metrics.increment("timeout_errors")
+            err = {"error": "LLM backend stream timed out"}
+            yield f"event: error\ndata: {json.dumps(err)}\n\n"
+        except LLMProviderError as exc:
+            stream_failed = True
+            await session.breaker.record_failure()
+            update_circuit_breaker(session.tier_used, session.breaker.is_open)
+            await metrics.increment("provider_errors")
+            err = {"error": str(exc)}
+            yield f"event: error\ndata: {json.dumps(err)}\n\n"
+        finally:
+            full_text = "".join(accumulated)
+            if saw_done and not stream_failed:
+                await session.breaker.record_success()
+                update_circuit_breaker(session.tier_used, False)
+                if usage_data:
+                    actual_tokens = _compute_actual_tokens(
+                        messages=messages,
+                        output_text=full_text,
+                        total_tokens=usage_data.get("total_tokens"),
+                        prompt_tokens=usage_data.get("prompt_tokens"),
+                        completion_tokens=usage_data.get("completion_tokens"),
+                    )
+                else:
+                    actual_tokens = _compute_actual_tokens(messages=messages, output_text=full_text)
+
+                if not skip_cache and full_text:
+                    await set_cached_response(cache_key, full_text)
+
+                elapsed = perf_counter() - start
+                await metrics.record_latency(elapsed)
+                await metrics.increment("total_tokens_generated", by=actual_tokens)
+                if session.fallback_count > 0:
+                    await metrics.increment("fallback_activations")
+                record_request(
+                    status="200",
+                    tier=session.tier_used,
+                    cached=False,
+                    duration_seconds=elapsed,
+                    tokens=actual_tokens,
+                )
+            else:
+                # Partial output on failure/disconnect: charge estimate if any text streamed, else 0
+                actual_tokens = (
+                    _compute_actual_tokens(messages=messages, output_text=full_text)
+                    if full_text
+                    else 0
+                )
+
+            await cleanup()
+
+    rl_info = RateLimitInfo(
+        limit=reservation.tokens_limit,
+        remaining=reservation.tokens_remaining,
+        reset_at=reservation.reset_at,
+        warning=reservation.warning,
+    )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers=_rl_headers(rl_info),
+        background=BackgroundTask(cleanup),
     )

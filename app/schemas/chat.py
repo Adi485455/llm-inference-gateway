@@ -57,7 +57,7 @@ class ChatRequest(BaseModel):
     )
     stream: bool = Field(
         default=False,
-        description="Streaming is accepted in the schema but not yet implemented.",
+        description="Stream tokens as Server-Sent Events (text/event-stream).",
     )
 
     def to_messages(self) -> list[dict]:

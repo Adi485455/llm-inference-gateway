@@ -15,7 +15,9 @@ Both share the same wire protocol (OpenAI chat completions JSON) and reuse
 the shared httpx.AsyncClient created in app.main lifespan.
 """
 
+import json
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import httpx
@@ -48,8 +50,72 @@ class ProviderResponse:
 # Error type
 # ---------------------------------------------------------------------------
 
+@dataclass
+class StreamEvent:
+    """Single parsed SSE event from an upstream OpenAI-compatible stream."""
+    raw_data: str = ""
+    content: str = ""
+    usage: dict | None = None
+    done: bool = False
 class LLMProviderError(Exception):
     """Raised when the upstream LLM backend returns an error or times out."""
+
+
+async def _stream_post(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict,
+    payload: dict,
+) -> AsyncIterator[StreamEvent]:
+    """
+    Stream SSE events from an OpenAI-compatible /chat/completions endpoint.
+    Raises LLMProviderError on HTTP errors, network failures, or timeouts.
+    """
+    try:
+        async with client.stream(
+            "POST",
+            url,
+            headers=headers,
+            json=payload,
+            timeout=settings.request_timeout_seconds,
+        ) as resp:
+            if resp.is_error:
+                body = (await resp.aread()).decode(errors="replace")[:300]
+                raise LLMProviderError(
+                    f"LLM backend returned HTTP {resp.status_code}: {body}"
+                )
+
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw_data = line[5:].strip()
+                if raw_data == "[DONE]":
+                    yield StreamEvent(raw_data="[DONE]", done=True)
+                    return
+
+                try:
+                    parsed = json.loads(raw_data)
+                except ValueError as exc:
+                    raise LLMProviderError("Invalid JSON chunk from LLM stream") from exc
+
+                choices = parsed.get("choices") or []
+                content = ""
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    content = delta.get("content") or ""
+
+                usage = parsed.get("usage")
+                yield StreamEvent(
+                    raw_data=raw_data,
+                    content=content,
+                    usage=usage if isinstance(usage, dict) else None,
+                    done=False,
+                )
+
+    except httpx.TimeoutException as exc:
+        raise LLMProviderError("LLM backend stream timed out") from exc
+    except httpx.RequestError as exc:
+        raise LLMProviderError(f"Cannot reach LLM backend: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +210,31 @@ class GroqProvider:
         )
         return _parse_response(data, self.model)
 
+    async def generate_stream(
+        self,
+        messages: list[dict],
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        if client is None:
+            raise LLMProviderError("Shared HTTP client not initialized")
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        async for event in _stream_post(client, self.BASE_URL, headers, payload):
+            yield event
+
 
 # ---------------------------------------------------------------------------
 # vLLM provider (self-hosted)
@@ -184,6 +275,27 @@ class vLLMProvider:
             timeout=settings.request_timeout_seconds,
         )
         return _parse_response(data, self.model)
+
+    async def generate_stream(
+        self,
+        messages: list[dict],
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        if client is None:
+            raise LLMProviderError("Shared HTTP client not initialized")
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        async for event in _stream_post(client, self._chat_url, {}, payload):
+            yield event
 
 
 # ---------------------------------------------------------------------------
