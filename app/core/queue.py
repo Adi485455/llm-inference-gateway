@@ -69,8 +69,24 @@ class BoundedQueue:
         self._sem.release()
 
 
+def per_replica_limits(
+    max_concurrent: int,
+    max_queue: int,
+    replica_count: int,
+) -> tuple[int, int]:
+    """Divide cluster-wide concurrency and queue limits evenly across replicas."""
+    replicas = max(1, replica_count)
+    return max(1, max_concurrent // replicas), max(1, max_queue // replicas)
+
+
+_per_replica_concurrent, _per_replica_queue = per_replica_limits(
+    settings.max_concurrent_requests,
+    settings.max_queue_depth,
+    settings.replica_count,
+)
+
 # Module-level singleton used by the chat route
 request_queue = BoundedQueue(
-    max_concurrent=settings.max_concurrent_requests,
-    max_queue=settings.max_queue_depth,
+    max_concurrent=_per_replica_concurrent,
+    max_queue=_per_replica_queue,
 )

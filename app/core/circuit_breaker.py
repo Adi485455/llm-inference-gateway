@@ -1,40 +1,23 @@
 """
-Per-provider circuit breaker.
+Distributed per-provider circuit breaker backed by Redis (with in-memory fallback).
 
-A circuit breaker prevents the router from repeatedly calling a provider that
-is known to be failing. It has three states:
+State is stored in Redis Hash `llm_gateway:cb:{name}` with fields:
+  • state         ("closed" | "open" | "half_open")
+  • failure_count (int)
+  • opened_at     (float epoch timestamp)
 
-  CLOSED   – normal; all requests pass through.
-  OPEN     – too many consecutive errors; requests are blocked immediately.
-             After `recovery_timeout` seconds the breaker moves to HALF_OPEN.
-  HALF_OPEN – one "probe" request is allowed through.
-             Success → CLOSED (reset failure count).
-             Failure → OPEN again (reset timer).
-
-Why this matters for the project
-─────────────────────────────────
-Without a circuit breaker, every request in the router's fallback chain
-waits for the full provider timeout before giving up. With a circuit breaker,
-a known-failing provider is skipped instantly — keeping P95 latency stable
-even when one backend is down.
-
-This is the textbook pattern used in production microservices (Martin Fowler,
-Netflix Hystrix, resilience4j). Knowing it and having implemented it is a
-strong interview talking point.
-
-Design choices
-──────────────
-• In-memory (not Redis): state is per-process which is correct for single-node.
-  For multi-process deployments, Redis INCR + EXPIRE per provider key would
-  make the state shared — that's the Phase 3 upgrade.
-• asyncio.Lock for thread-safety inside the async event loop.
-• Conservative recovery: half-open → open on ANY failure (not just threshold).
+Atomic Lua scripts ensure all gateway replicas share the exact same
+CLOSED -> OPEN -> HALF_OPEN -> CLOSED transitions without races.
+If Redis is unreachable, falls back gracefully to local in-memory state.
 """
 
 import asyncio
+import contextlib
 import logging
 import time
 from enum import Enum
+
+from app.core.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +28,59 @@ class CircuitState(Enum):
     HALF_OPEN = "half_open"
 
 
+_LUA_CB_CAN_ATTEMPT = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local recovery = tonumber(ARGV[2])
+
+local state = redis.call('HGET', key, 'state')
+if not state or state == 'closed' then
+    return {'closed', 1}
+end
+if state == 'open' then
+    local opened_at = tonumber(redis.call('HGET', key, 'opened_at') or '0')
+    if (now - opened_at) >= recovery then
+        redis.call('HSET', key, 'state', 'half_open')
+        return {'half_open', 1}
+    end
+    return {'open', 0}
+end
+return {'half_open', 1}
+"""
+
+_LUA_CB_FAILURE = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local threshold = tonumber(ARGV[2])
+
+local state = redis.call('HGET', key, 'state') or 'closed'
+local count = tonumber(redis.call('HINCRBY', key, 'failure_count', 1))
+
+if state == 'half_open' then
+    redis.call('HSET', key, 'state', 'open', 'opened_at', tostring(now))
+    return {'open', count}
+end
+
+if state == 'closed' and count >= threshold then
+    redis.call('HSET', key, 'state', 'open', 'opened_at', tostring(now))
+    return {'open', count}
+end
+
+redis.call('HSET', key, 'state', state)
+return {state, count}
+"""
+
+_LUA_CB_SUCCESS = """
+local key = KEYS[1]
+redis.call('HSET', key, 'state', 'closed', 'failure_count', 0)
+redis.call('HDEL', key, 'opened_at')
+return 'closed'
+"""
+
+
 class CircuitBreaker:
     """
-    Async circuit breaker for a single LLM provider.
-
-    Args
-    ────
-    name              – Provider name (used in logs and metrics).
-    failure_threshold – Consecutive failures before opening the circuit.
-    recovery_timeout  – Seconds to wait in OPEN before trying HALF_OPEN.
+    Async circuit breaker for a single LLM provider, shared via Redis across replicas.
     """
 
     def __init__(
@@ -65,6 +92,7 @@ class CircuitBreaker:
         self.name = name
         self.failure_threshold = failure_threshold
         self.recovery_timeout = recovery_timeout
+        self._key = f"llm_gateway:cb:{name}"
 
         self._state = CircuitState.CLOSED
         self._failure_count = 0
@@ -80,75 +108,69 @@ class CircuitBreaker:
         return self._state == CircuitState.OPEN
 
     async def can_attempt(self) -> bool:
-        """
-        Returns True if the caller is allowed to attempt a request.
+        try:
+            raw = await redis_client.eval(  # type: ignore[misc]
+                _LUA_CB_CAN_ATTEMPT,
+                1,
+                self._key,
+                time.time(),
+                self.recovery_timeout,
+            )
+            state_str, allowed = str(raw[0]), bool(int(raw[1]))
+            self._state = CircuitState(state_str)
+            return allowed
+        except Exception:
+            return await self._local_can_attempt()
 
-        CLOSED    → always True
-        HALF_OPEN → True (one probe allowed)
-        OPEN      → True only if recovery_timeout has elapsed (→ HALF_OPEN)
-                    False otherwise
-        """
+    async def _local_can_attempt(self) -> bool:
         async with self._lock:
             if self._state == CircuitState.CLOSED:
                 return True
-
             if self._state == CircuitState.OPEN:
-                elapsed = time.monotonic() - (self._opened_at or 0)
+                elapsed = time.monotonic() - (self._opened_at or 0.0)
                 if elapsed >= self.recovery_timeout:
-                    logger.info(
-                        "CircuitBreaker[%s] OPEN → HALF_OPEN after %.0fs",
-                        self.name,
-                        elapsed,
-                    )
                     self._state = CircuitState.HALF_OPEN
                     return True
                 return False
-
-            # HALF_OPEN: allow the probe
             return True
 
     async def record_success(self) -> None:
-        """Call after a successful provider call → reset to CLOSED."""
+        with contextlib.suppress(Exception):
+            await redis_client.eval(_LUA_CB_SUCCESS, 1, self._key)  # type: ignore[misc]
         async with self._lock:
-            if self._state != CircuitState.CLOSED:
-                logger.info(
-                    "CircuitBreaker[%s] %s → CLOSED (success)",
-                    self.name,
-                    self._state.value,
-                )
             self._state = CircuitState.CLOSED
             self._failure_count = 0
             self._opened_at = None
 
     async def record_failure(self) -> None:
-        """Call after a failed provider call → may open the circuit."""
+        try:
+            raw = await redis_client.eval(  # type: ignore[misc]
+                _LUA_CB_FAILURE,
+                1,
+                self._key,
+                time.time(),
+                self.failure_threshold,
+            )
+            state_str, count = str(raw[0]), int(raw[1])
+            self._state = CircuitState(state_str)
+            self._failure_count = count
+            if self._state == CircuitState.OPEN:
+                self._opened_at = time.monotonic()
+            return
+        except Exception:
+            await self._local_record_failure()
+
+    async def _local_record_failure(self) -> None:
         async with self._lock:
             self._failure_count += 1
-
-            if self._state == CircuitState.HALF_OPEN:
-                # Any failure in half-open → back to open
-                self._state = CircuitState.OPEN
-                self._opened_at = time.monotonic()
-                logger.warning(
-                    "CircuitBreaker[%s] HALF_OPEN → OPEN (probe failed)",
-                    self.name,
-                )
-                return
-
-            if (
+            if self._state == CircuitState.HALF_OPEN or (
                 self._state == CircuitState.CLOSED
                 and self._failure_count >= self.failure_threshold
             ):
                 self._state = CircuitState.OPEN
                 self._opened_at = time.monotonic()
-                logger.warning(
-                    "CircuitBreaker[%s] CLOSED → OPEN after %d consecutive failures",
-                    self.name,
-                    self._failure_count,
-                )
 
     def snapshot(self) -> dict:
-        """Return current state for the metrics endpoint."""
         return {
             "state": self._state.value,
             "failure_count": self._failure_count,
@@ -156,15 +178,10 @@ class CircuitBreaker:
         }
 
 
-# ---------------------------------------------------------------------------
-# Registry — one breaker per provider alias
-# ---------------------------------------------------------------------------
-
 _breakers: dict[str, CircuitBreaker] = {}
 
 
 def get_breaker(alias: str) -> CircuitBreaker:
-    """Get or create the circuit breaker for a provider alias."""
     if alias not in _breakers:
         _breakers[alias] = CircuitBreaker(
             name=alias,

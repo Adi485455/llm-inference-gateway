@@ -27,8 +27,9 @@ class Settings(BaseSettings):
     cors_origins: str = ""                  # comma-separated; empty = CORS disabled
 
     # --- Concurrency / queue ─────────────────────────────────────────────────
-    max_concurrent_requests: int = 10
-    max_queue_depth: int = 50
+    replica_count: int = 1              # number of gateway replicas behind LB
+    max_concurrent_requests: int = 10   # cluster-wide simultaneous LLM calls
+    max_queue_depth: int = 50           # cluster-wide max waiting requests
     request_timeout_seconds: float = 60.0
 
     # --- Token rate limiting ─────────────────────────────────────────────────

@@ -14,6 +14,8 @@ Covers:
 import asyncio
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 import app.services.router as router_module
 from app.core.circuit_breaker import (
     CircuitBreaker,
@@ -23,6 +25,15 @@ from app.core.circuit_breaker import (
 )
 from app.services.llm_provider import LLMProviderError, ProviderResponse
 from app.services.router import ModelProfile
+
+
+@pytest.fixture(autouse=True)
+def local_breaker_mode():
+    """Force local fallback in unit tests so live Redis keys never leak between runs."""
+    offline_redis = AsyncMock()
+    offline_redis.eval = AsyncMock(side_effect=ConnectionError("offline unit test"))
+    with patch("app.core.circuit_breaker.redis_client", offline_redis):
+        yield
 
 
 class TestCircuitBreakerUnit:
