@@ -7,7 +7,7 @@ Tests for Phase 2 — Step 10 (Multiple replicas):
 import asyncio
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import redis.asyncio as aioredis
@@ -77,6 +77,46 @@ class TestSharedRedisCircuitBreakerAcrossReplicas:
             assert await replica1.can_attempt() is True
             assert replica1.state == CircuitState.CLOSED
 
+    async def test_single_half_open_probe_across_replicas_with_lease_expiry(self, live_redis):
+        replica1 = CircuitBreaker("probe-test", failure_threshold=2, recovery_timeout=0.05, probe_timeout=0.15)
+        replica2 = CircuitBreaker("probe-test", failure_threshold=2, recovery_timeout=0.05, probe_timeout=0.15)
+
+        with patch.object(cb_module, "redis_client", live_redis):
+            await replica1.record_failure()
+            await replica1.record_failure()
+            assert await replica2.can_attempt() is False
+
+            # Wait past recovery_timeout -> only ONE replica wins the half-open probe
+            await asyncio.sleep(0.08)
+            r1_won = await replica1.can_attempt()
+            r2_won = await replica2.can_attempt()
+            assert r1_won is True
+            assert r2_won is False
+
+            # Simulate replica1 crashing (never calls record_success/failure):
+            # after probe_timeout expires, replica2 can take over the probe
+            await asyncio.sleep(0.18)
+            assert await replica2.can_attempt() is True
+
+    async def test_redis_down_falls_back_to_local_breaker(self):
+        broken_redis = AsyncMock()
+        broken_redis.eval = AsyncMock(side_effect=ConnectionError("Redis down"))
+
+        cb = CircuitBreaker("fallback-test", failure_threshold=2, recovery_timeout=0.05, probe_timeout=0.1)
+        with patch.object(cb_module, "redis_client", broken_redis):
+            # Allows normal CLOSED requests despite Redis being down
+            assert await cb.can_attempt() is True
+            await cb.record_failure()
+            assert await cb.can_attempt() is True
+            await cb.record_failure()
+            # Local breaker trips OPEN
+            assert await cb.can_attempt() is False
+            # Local breaker recovers to HALF_OPEN then CLOSED
+            await asyncio.sleep(0.06)
+            assert await cb.can_attempt() is True
+            await cb.record_success()
+            assert await cb.can_attempt() is True
+
 
 class TestMultiReplicaDeploymentConfigs:
     def test_nginx_and_compose_configs_present(self):
@@ -88,7 +128,9 @@ class TestMultiReplicaDeploymentConfigs:
         assert "gateway-1:8000" in nginx
         assert "gateway-2:8000" in nginx
         assert "proxy_buffering off;" in nginx
-        assert "proxy_next_upstream" in nginx
+        assert "proxy_read_timeout 90s;" in nginx
+        assert "proxy_next_upstream error;" in nginx
+        assert "non_idempotent" not in nginx
 
         assert "gateway-1:" in compose
         assert "gateway-2:" in compose
