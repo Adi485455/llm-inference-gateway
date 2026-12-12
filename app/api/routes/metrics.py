@@ -13,7 +13,7 @@ from app.core.circuit_breaker import all_breaker_snapshots
 from app.core.metrics import metrics
 from app.core.queue import request_queue
 from app.core.rate_limiter import get_current_usage
-from app.core.security import verify_admin_key
+from app.core.security import verify_admin_key, verify_metrics_key
 
 router = APIRouter(
     prefix="/admin",
@@ -21,7 +21,10 @@ router = APIRouter(
     dependencies=[Depends(verify_admin_key)],
 )
 
-prom_router = APIRouter(tags=["Monitoring"])
+prom_router = APIRouter(
+    tags=["Monitoring"],
+    dependencies=[Depends(verify_metrics_key)],
+)
 
 
 @router.get(

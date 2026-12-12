@@ -10,6 +10,7 @@ import pytest
 
 # Set required env vars before any app module is imported
 os.environ.setdefault("ADMIN_API_KEY", "test-admin-secret-key")
+os.environ.setdefault("METRICS_API_KEY", "test-metrics-secret-key")
 os.environ.setdefault("GROQ_API_KEY", "fake-groq-key-for-tests")
 os.environ.setdefault("VLLM_BASE_URL", "")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")

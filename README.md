@@ -162,7 +162,7 @@ python benchmark.py --url http://127.0.0.1:8000 --key gw_YOUR_TENANT_KEY --total
 | `POST` | `/v1/chat/completions` | Tenant `X-API-Key` | Chat completion with tenant-scoped caching, queue backpressure, token limits, and multi-LLM routing |
 | `GET` | `/admin/metrics` | `ADMIN_API_KEY` | Counters, P50/P95/P99 latency, cache hit rate, queue depth, circuit breaker states |
 | `GET` | `/admin/my-usage` | `ADMIN_API_KEY` | Token consumption, remaining budget, and warning status for a `tenant_id` |
-| `GET` | `/metrics` | None | Prometheus text exposition format |
+| `GET` | `/metrics` | `METRICS_API_KEY` | Prometheus text exposition format (`Authorization: Bearer` or `X-API-Key`; see `prometheus.yml`) |
 
 ---
 

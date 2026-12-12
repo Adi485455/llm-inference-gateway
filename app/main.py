@@ -3,13 +3,14 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.api.routes.metrics import prom_router
 from app.api.routes.metrics import router as metrics_router
 from app.core.config import settings
-from app.core.middleware import RequestIDFilter, RequestIDMiddleware
+from app.core.middleware import MaxBodySizeMiddleware, RequestIDFilter, RequestIDMiddleware
 from app.core.redis_client import redis_client
 
 
@@ -62,7 +63,25 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
 app.add_middleware(RequestIDMiddleware)
+
+if settings.cors_origins:
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-API-Key", "Cache-Control", "X-Request-ID"],
+            expose_headers=[
+                "X-Request-ID",
+                "X-RateLimit-Limit",
+                "X-RateLimit-Remaining",
+                "X-RateLimit-Reset",
+                "X-Token-Budget-Warning",
+            ],
+        )
 
 app.include_router(health_router)
 app.include_router(chat_router)

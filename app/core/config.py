@@ -18,10 +18,13 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     cache_ttl_seconds: int = 300
 
-    # --- Admin auth ──────────────────────────────────────────────────────────
-    # Must be set to access /admin/* routes; when empty, all admin requests
-    # are rejected. Tenant auth uses per-tenant keys stored in Redis.
+    # --- Admin & Metrics auth ────────────────────────────────────────────────
     admin_api_key: str = ""
+    metrics_api_key: str = ""
+
+    # --- Security / HTTP hardening ───────────────────────────────────────────
+    max_request_body_bytes: int = 131_072   # 128 KB
+    cors_origins: str = ""                  # comma-separated; empty = CORS disabled
 
     # --- Concurrency / queue ─────────────────────────────────────────────────
     max_concurrent_requests: int = 10

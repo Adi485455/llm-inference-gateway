@@ -45,6 +45,7 @@ jobs:
       - name: Run unit and integration tests
         env:
           ADMIN_API_KEY: ci-test-admin-key
+          METRICS_API_KEY: ci-test-metrics-key
           GROQ_API_KEY: ci-fake-groq-key
           REDIS_URL: redis://localhost:6379/0
         run: pytest tests/ -v

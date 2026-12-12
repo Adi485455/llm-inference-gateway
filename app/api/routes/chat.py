@@ -104,6 +104,9 @@ async def chat_completion(
         )
 
     # ── 3. Check tenant-scoped cache BEFORE reserving tokens ────────────────
+    cache_control = raw_request.headers.get("cache-control", "").lower()
+    skip_cache = request.bypass_cache or ("no-store" in cache_control)
+
     cache_key = generate_cache_key(
         tenant_id=tenant.tenant_id,
         model=request.model or "auto",
@@ -111,7 +114,7 @@ async def chat_completion(
         temperature=request.temperature,
         max_tokens=request.max_tokens,
     )
-    cached = await get_cached_response(cache_key)
+    cached = None if skip_cache else await get_cached_response(cache_key)
 
     if cached is not None:
         await metrics.increment("cache_hits")
@@ -251,7 +254,8 @@ async def chat_completion(
     )
 
     # ── 8. Cache fresh response & record telemetry ──────────────────────────
-    await set_cached_response(cache_key, prov.text)
+    if not skip_cache:
+        await set_cached_response(cache_key, prov.text)
 
     elapsed = perf_counter() - start
     elapsed_ms = elapsed * 1000

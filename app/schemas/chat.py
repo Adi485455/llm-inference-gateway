@@ -50,7 +50,11 @@ class ChatRequest(BaseModel):
         ),
     )
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=512, ge=1, le=4096)
+    max_tokens: int = Field(default=512, ge=1, le=2048)
+    bypass_cache: bool = Field(
+        default=False,
+        description="Skip both Redis cache read and write for sensitive prompts.",
+    )
     stream: bool = Field(
         default=False,
         description="Streaming is accepted in the schema but not yet implemented.",

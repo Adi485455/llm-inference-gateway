@@ -231,3 +231,31 @@ class TestCrossTenantIsolationAndRotation:
             usage = await get_current_usage("acme-corp", budget=1000)
             assert usage.tokens_used == 300
             assert usage.tokens_remaining == 700
+
+        # Old key MUST return HTTP 401 immediately; new key MUST work (HTTP 200)
+        fast_provider = AsyncMock()
+        fast_provider.generate = AsyncMock(
+            return_value=ProviderResponse(text="rotated ok", model="llama3-8b", prompt_tokens=5, completion_tokens=5, total_tokens=10)
+        )
+        registry = {"fast": ModelProfile("fast", "Fast", "llama3-8b", 8000, 0.05, fast_provider)}
+        with (
+            patch.object(sec_module, "redis_client", fake_redis),
+            patch.object(cache_module, "redis_client", fake_redis),
+            patch.object(rl_module, "redis_client", fake_redis),
+            patch("app.services.router.get_registry", return_value=registry),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                r_old = await client.post(
+                    "/v1/chat/completions",
+                    headers={"X-API-Key": old_raw},
+                    json={"message": "hello"},
+                )
+                assert r_old.status_code == 401
+
+                r_new = await client.post(
+                    "/v1/chat/completions",
+                    headers={"X-API-Key": new_raw},
+                    json={"message": "hello"},
+                )
+                assert r_new.status_code == 200
+                assert r_new.json()["response"] == "rotated ok"

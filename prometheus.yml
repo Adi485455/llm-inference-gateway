@@ -1,0 +1,13 @@
+# Sample Prometheus scrape configuration for the LLM Inference Gateway.
+# Uses the dedicated METRICS_API_KEY (never ADMIN_API_KEY).
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "llm-inference-gateway"
+    metrics_path: "/metrics"
+    authorization:
+      type: Bearer
+      credentials: "${METRICS_API_KEY}"
+    static_configs:
+      - targets: ["gateway:8000"]

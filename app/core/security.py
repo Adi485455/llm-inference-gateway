@@ -27,7 +27,7 @@ import secrets
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Security, status
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import settings
 from app.core.redis_client import redis_client
@@ -38,6 +38,7 @@ api_key_header = APIKeyHeader(
     name="X-API-Key",
     auto_error=False,
 )
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 @dataclass(frozen=True)
@@ -130,3 +131,28 @@ async def verify_admin_key(
         )
 
     return api_key
+
+
+async def verify_metrics_key(
+    api_key: str | None = Security(api_key_header),
+    bearer: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> str:
+    """
+    Validate the Prometheus scrape key for GET /metrics.
+    Accepts Authorization: Bearer <key> or X-API-Key: <key>.
+    Rejects ALL scrapes if METRICS_API_KEY is unset.
+    """
+    if not settings.metrics_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Metrics API key is not configured",
+        )
+
+    candidate = bearer.credentials if bearer is not None else api_key
+    if not candidate or not secrets.compare_digest(candidate, settings.metrics_api_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing metrics API key",
+        )
+
+    return candidate
