@@ -1,6 +1,7 @@
 import logging
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 
 from app.api.routes.health import router as health_router
@@ -29,15 +30,22 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.http = httpx.AsyncClient(
+        timeout=httpx.Timeout(60, connect=5),
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
     logger.info(
         "Starting %s (env=%s, vllm_url=%s)",
         settings.app_name,
         settings.app_env,
         settings.vllm_base_url or "groq-cloud",
     )
-    yield
-    await redis_client.aclose()
-    logger.info("Shutdown complete.")
+    try:
+        yield
+    finally:
+        await app.state.http.aclose()
+        await redis_client.aclose()
+        logger.info("Shutdown complete.")
 
 
 app = FastAPI(

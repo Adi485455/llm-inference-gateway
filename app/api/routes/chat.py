@@ -176,6 +176,7 @@ async def chat_completion(
                     temperature=request.temperature,
                     max_tokens=request.max_tokens,
                     model_hint=request.model,
+                    http_client=getattr(raw_request.app.state, "http", None),
                 ),
                 timeout=settings.request_timeout_seconds,
             )

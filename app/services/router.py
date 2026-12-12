@@ -23,6 +23,8 @@ Auto-routing Algorithm
 import logging
 from dataclasses import dataclass
 
+import httpx
+
 from app.core.circuit_breaker import get_breaker
 from app.core.config import settings
 from app.core.prometheus_metrics import FALLBACK_COUNTER, update_circuit_breaker
@@ -174,6 +176,7 @@ async def route(
     temperature: float,
     max_tokens: int,
     model_hint: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> RoutingResult:
     """
     Select the best healthy provider and generate a response.
@@ -222,6 +225,7 @@ async def route(
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                client=http_client,
             )
             await breaker.record_success()
             update_circuit_breaker(alias, False)

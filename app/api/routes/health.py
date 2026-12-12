@@ -8,7 +8,7 @@ Health and readiness probes.
 import logging
 
 import httpx
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
 
 from app.core.redis_client import redis_client
@@ -24,7 +24,7 @@ def health_check():
 
 
 @router.get("/ready", summary="Readiness probe – checks Redis and LLM backend")
-async def readiness_check():
+async def readiness_check(request: Request):
     checks: dict[str, str] = {}
     healthy = True
 
@@ -40,8 +40,8 @@ async def readiness_check():
     # ── LLM backend (vLLM or Groq) ───────────────────────────────────────────
     if settings.vllm_base_url:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                r = await client.get(f"{settings.vllm_base_url}/models")
+            client: httpx.AsyncClient = request.app.state.http
+            r = await client.get(f"{settings.vllm_base_url}/models", timeout=5.0)
             checks["llm_backend"] = "ok" if r.is_success else f"http_{r.status_code}"
             if not r.is_success:
                 healthy = False

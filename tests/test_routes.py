@@ -215,7 +215,7 @@ class TestChatEndpoint:
         """The `model` field in the request is forwarded to the router."""
         captured = {}
 
-        async def fake_route(messages, temperature, max_tokens, model_hint=None):
+        async def fake_route(messages, temperature, max_tokens, model_hint=None, http_client=None):
             captured["hint"] = model_hint
             return routing_result
 

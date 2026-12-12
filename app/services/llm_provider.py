@@ -2,7 +2,7 @@
 LLM provider abstraction.
 
 Each provider:
-  • Accepts the same interface: generate(messages, temperature, max_tokens)
+  • Accepts the same interface: generate(messages, temperature, max_tokens, client)
   • Returns a ProviderResponse with generated text + exact token counts
   • Raises LLMProviderError on any failure (network, timeout, bad response)
 
@@ -11,8 +11,8 @@ Providers
   GroqProvider   – Groq cloud (OpenAI-compatible API); fast, cheap
   vLLMProvider   – Self-hosted vLLM server (OpenAI-compatible API); free on-prem
 
-Both share the same wire protocol (OpenAI chat completions JSON) so a single
-_post() helper handles transport-level errors for both.
+Both share the same wire protocol (OpenAI chat completions JSON) and reuse
+the shared httpx.AsyncClient created in app.main lifespan.
 """
 
 import logging
@@ -57,14 +57,17 @@ class LLMProviderError(Exception):
 # ---------------------------------------------------------------------------
 
 async def _post(
+    client: httpx.AsyncClient,
     url: str,
     headers: dict,
     payload: dict,
-    timeout: float,
+    timeout: float | None = None,
 ) -> dict:
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, headers=headers, json=payload)
+        kwargs: dict = {"headers": headers, "json": payload}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        resp = await client.post(url, **kwargs)
 
         if resp.is_error:
             raise LLMProviderError(
@@ -103,12 +106,6 @@ def _parse_response(data: dict, model_id: str) -> ProviderResponse:
 class GroqProvider:
     """
     Groq's hosted LLM service (OpenAI-compatible endpoint).
-    Fast inference via custom LPU hardware. Generous free tier.
-
-    Args
-    ────
-    model  – Override the default model. Allows one GroqProvider instance
-             per model tier (e.g. llama3-8b for fast, llama3-70b for balanced).
     """
 
     BASE_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -123,7 +120,11 @@ class GroqProvider:
         messages: list[dict],
         temperature: float = 0.7,
         max_tokens: int = 512,
+        client: httpx.AsyncClient | None = None,
     ) -> ProviderResponse:
+        if client is None:
+            raise LLMProviderError("Shared HTTP client not initialized")
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -135,7 +136,10 @@ class GroqProvider:
             "max_tokens": max_tokens,
         }
         data = await _post(
-            self.BASE_URL, headers, payload,
+            client,
+            self.BASE_URL,
+            headers,
+            payload,
             timeout=settings.request_timeout_seconds,
         )
         return _parse_response(data, self.model)
@@ -148,11 +152,6 @@ class GroqProvider:
 class vLLMProvider:
     """
     Self-hosted vLLM inference server (OpenAI-compatible API).
-
-    vLLM uses PagedAttention for KV-cache management and continuous batching,
-    achieving 10-50× better throughput than naive single-request serving.
-    The gateway's BoundedQueue acts as admission control so the vLLM
-    scheduler is never overwhelmed.
     """
 
     def __init__(self, model: str | None = None) -> None:
@@ -166,7 +165,11 @@ class vLLMProvider:
         messages: list[dict],
         temperature: float = 0.7,
         max_tokens: int = 512,
+        client: httpx.AsyncClient | None = None,
     ) -> ProviderResponse:
+        if client is None:
+            raise LLMProviderError("Shared HTTP client not initialized")
+
         payload = {
             "model": self.model,
             "messages": messages,
@@ -174,7 +177,10 @@ class vLLMProvider:
             "max_tokens": max_tokens,
         }
         data = await _post(
-            self._chat_url, {}, payload,
+            client,
+            self._chat_url,
+            {},
+            payload,
             timeout=settings.request_timeout_seconds,
         )
         return _parse_response(data, self.model)
