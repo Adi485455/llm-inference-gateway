@@ -1,8 +1,8 @@
 """
 Monitoring endpoints.
 
-GET /admin/metrics     – aggregate counters + latency percentiles + queue + circuit breakers
-GET /admin/my-usage    – token budget status for the calling API key
+GET /admin/metrics     – aggregate counters + latency percentiles + queue + circuit breakers (ADMIN_API_KEY)
+GET /admin/my-usage    – token budget status for a tenant (ADMIN_API_KEY)
 GET /metrics           – Prometheus text exposition endpoint (for scraping)
 """
 
@@ -13,12 +13,12 @@ from app.core.circuit_breaker import all_breaker_snapshots
 from app.core.metrics import metrics
 from app.core.queue import request_queue
 from app.core.rate_limiter import get_current_usage
-from app.core.security import verify_api_key
+from app.core.security import verify_admin_key
 
 router = APIRouter(
     prefix="/admin",
     tags=["Monitoring"],
-    dependencies=[Depends(verify_api_key)],
+    dependencies=[Depends(verify_admin_key)],
 )
 
 prom_router = APIRouter(tags=["Monitoring"])
@@ -40,14 +40,15 @@ async def get_metrics():
 
 @router.get(
     "/my-usage",
-    summary="Token budget status for the calling API key",
+    summary="Token budget status for a tenant (admin-protected)",
 )
-async def get_my_usage(api_key: str = Depends(verify_api_key)):
+async def get_my_usage(tenant_id: str = "default"):
     """
-    Returns current token consumption and remaining budget for this API key.
+    Returns current token consumption and remaining budget for `tenant_id`.
     """
-    rl = await get_current_usage(api_key)
+    rl = await get_current_usage(tenant_id)
     return {
+        "tenant_id": tenant_id,
         "token_budget": {
             "limit": rl.tokens_limit,
             "used": rl.tokens_used,
@@ -55,7 +56,7 @@ async def get_my_usage(api_key: str = Depends(verify_api_key)):
             "reset_at": rl.reset_at,
             "pct_used": round(rl.pct_used * 100, 1),
             "warning": rl.warning,
-        }
+        },
     }
 
 

@@ -3,15 +3,14 @@ Chat completion route — the heart of the gateway.
 
 Request lifecycle
 ─────────────────
-1.  Authenticate (X-API-Key header, timing-safe compare).
-2.  Validate request (ChatRequest + messages).
-3.  Check Redis cache → return early on hit BEFORE reserving tokens.
-4.  Reserve estimated tokens (prompt + max_tokens) atomically in Redis.
-5.  Bounded queue admission → HTTP 429 if queue is full (backpressure).
-6.  Call model via multi-LLM router (with circuit breakers & deadline).
-7.  Settle tokens in `finally` against the exact same window key
-    (charge actual usage, or refund everything if no output was produced).
-8.  Cache fresh response, record telemetry, return JSON + rate-limit headers.
+1.  Authenticate (per-tenant X-API-Key in Redis, never fails open).
+2.  Validate request & check tenant tier permissions.
+3.  Check tenant-scoped Redis cache → return early on hit BEFORE reserving.
+4.  Reserve estimated tokens (prompt + max_tokens) under tenant budget.
+5.  Bounded queue admission → HTTP 429 if queue is full.
+6.  Call model via multi-LLM router (filtered by tenant.allowed_tiers).
+7.  Settle tokens in `finally` (shielded from cancellation/disconnect).
+8.  Cache fresh response under tenant key, record telemetry, return JSON.
 """
 
 import asyncio
@@ -34,7 +33,7 @@ from app.core.rate_limiter import (
     reserve_tokens,
     settle_tokens,
 )
-from app.core.security import verify_api_key
+from app.core.security import TenantContext, verify_api_key
 from app.core.token_counter import estimate_tokens_messages, estimate_tokens_text
 from app.schemas.chat import (
     ChatRequest,
@@ -79,12 +78,12 @@ async def chat_completion(
     request: ChatRequest,
     raw_request: Request,
     response: Response,
-    api_key: str = Depends(verify_api_key),
+    tenant: TenantContext = Depends(verify_api_key),
 ) -> ChatResponse:
     start = perf_counter()
     await metrics.increment("total_requests")
 
-    # ── 2. Validate canonical messages ──────────────────────────────────────
+    # ── 2. Validate canonical messages & tenant tier permissions ────────────
     try:
         messages = request.to_messages()
     except ValueError as exc:
@@ -93,8 +92,20 @@ async def chat_completion(
             detail=str(exc),
         ) from exc
 
-    # ── 3. Check cache BEFORE reserving tokens ──────────────────────────────
+    if (
+        request.model
+        and request.model != "auto"
+        and tenant.allowed_tiers
+        and request.model not in tenant.allowed_tiers
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Model tier '{request.model}' is not allowed for tenant '{tenant.tenant_id}'",
+        )
+
+    # ── 3. Check tenant-scoped cache BEFORE reserving tokens ────────────────
     cache_key = generate_cache_key(
+        tenant_id=tenant.tenant_id,
         model=request.model or "auto",
         messages=messages,
         temperature=request.temperature,
@@ -114,7 +125,7 @@ async def chat_completion(
             duration_seconds=elapsed,
         )
 
-        usage_rl = await get_current_usage(api_key)
+        usage_rl = await get_current_usage(tenant.tenant_id, budget=tenant.budget)
         rl_info = RateLimitInfo(
             limit=usage_rl.tokens_limit,
             remaining=usage_rl.tokens_remaining,
@@ -122,7 +133,7 @@ async def chat_completion(
             warning=usage_rl.warning,
         )
 
-        logger.info("cache=HIT latency_ms=%.1f", elapsed_ms)
+        logger.info("tenant=%s cache=HIT latency_ms=%.1f", tenant.tenant_id, elapsed_ms)
         response.headers.update(_rl_headers(rl_info))
 
         return ChatResponse(
@@ -136,9 +147,13 @@ async def chat_completion(
 
     await metrics.increment("cache_misses")
 
-    # ── 4. Reserve estimated prompt + max_tokens ────────────────────────────
+    # ── 4. Reserve estimated prompt + max_tokens under tenant budget ────────
     estimated_tokens = estimate_tokens_messages(messages) + request.max_tokens
-    reservation = await reserve_tokens(api_key, estimated_tokens)
+    reservation = await reserve_tokens(
+        tenant.tenant_id,
+        estimated_tokens,
+        budget=tenant.budget,
+    )
     if not reservation.accepted:
         await metrics.increment("rate_limited_requests")
         RATE_LIMITED_COUNTER.inc()
@@ -154,7 +169,7 @@ async def chat_completion(
             detail={
                 "error": "token_budget_exceeded",
                 "message": (
-                    f"Token budget exhausted. "
+                    f"Token budget exhausted for tenant '{tenant.tenant_id}'. "
                     f"Used {reservation.tokens_used:,} / {reservation.tokens_limit:,} tokens. "
                     f"Resets at Unix timestamp {reservation.reset_at}."
                 ),
@@ -193,6 +208,7 @@ async def chat_completion(
                     max_tokens=request.max_tokens,
                     model_hint=request.model,
                     http_client=getattr(raw_request.app.state, "http", None),
+                    allowed_tiers=tenant.allowed_tiers or None,
                 ),
                 timeout=settings.request_timeout_seconds,
             )
@@ -223,8 +239,6 @@ async def chat_completion(
             request_queue.release()
             update_queue_depth(request_queue.waiting)
     finally:
-        # Shield settlement so a client disconnect / second CancelledError
-        # cannot abort the Redis refund/charge in flight.
         final_rl = await asyncio.shield(settle_tokens(reservation, actual_tokens))
 
     assert prov is not None and result is not None
@@ -256,7 +270,8 @@ async def chat_completion(
     )
 
     logger.info(
-        "cache=MISS tier=%s model=%s fallbacks=%d tokens=%d latency_ms=%.1f budget_pct=%.0f%%",
+        "tenant=%s cache=MISS tier=%s model=%s fallbacks=%d tokens=%d latency_ms=%.1f budget_pct=%.0f%%",
+        tenant.tenant_id,
         result.tier_used,
         prov.model,
         result.fallback_count,

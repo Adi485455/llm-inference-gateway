@@ -116,7 +116,13 @@ cd llm-inference-gateway
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Set GATEWAY_API_KEY and GROQ_API_KEY and/or VLLM_BASE_URL in .env
+# Set ADMIN_API_KEY and GROQ_API_KEY and/or VLLM_BASE_URL in .env
+```
+
+Provision a per-tenant API key in Redis (printed once):
+
+```bash
+python scripts/manage_keys.py create --tenant acme --budget 100000 --tiers fast,balanced,powerful
 ```
 
 Start Redis and the gateway:
@@ -141,8 +147,8 @@ docker compose up --build
 pip install -r requirements-dev.txt
 pytest tests/ -v
 
-# Run the async latency benchmark against a running gateway
-python benchmark.py --url http://127.0.0.1:8000 --key YOUR_GATEWAY_API_KEY --total 200 --concurrency 20 --warm-fraction 0.20
+# Run the async latency benchmark against a running gateway with a tenant key
+python benchmark.py --url http://127.0.0.1:8000 --key gw_YOUR_TENANT_KEY --total 200 --concurrency 20 --warm-fraction 0.20
 ```
 
 ---
@@ -153,9 +159,9 @@ python benchmark.py --url http://127.0.0.1:8000 --key YOUR_GATEWAY_API_KEY --tot
 |---|---|---|---|
 | `GET` | `/health` | None | Liveness probe |
 | `GET` | `/ready` | None | Readiness probe (checks Redis `PING` + vLLM `/models`) |
-| `POST` | `/v1/chat/completions` | `X-API-Key` | Chat completion with caching, queue backpressure, token limits, and multi-LLM routing |
-| `GET` | `/admin/metrics` | `X-API-Key` | Counters, P50/P95/P99 latency, cache hit rate, queue depth, circuit breaker states |
-| `GET` | `/admin/my-usage` | `X-API-Key` | Per-key token consumption, remaining budget, and warning status |
+| `POST` | `/v1/chat/completions` | Tenant `X-API-Key` | Chat completion with tenant-scoped caching, queue backpressure, token limits, and multi-LLM routing |
+| `GET` | `/admin/metrics` | `ADMIN_API_KEY` | Counters, P50/P95/P99 latency, cache hit rate, queue depth, circuit breaker states |
+| `GET` | `/admin/my-usage` | `ADMIN_API_KEY` | Token consumption, remaining budget, and warning status for a `tenant_id` |
 | `GET` | `/metrics` | None | Prometheus text exposition format |
 
 ---

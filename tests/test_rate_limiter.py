@@ -88,14 +88,13 @@ class TestConsumeTokens:
         # Should NOT call GET or INCRBY separately
         assert not hasattr(mock_redis, "incrby") or not mock_redis.incrby.called
 
-    async def test_key_is_hashed(self, mock_redis):
-        """The raw API key must never reach Redis as a key."""
+    async def test_key_is_scoped_by_tenant_id(self, mock_redis):
+        """Rate limit key is scoped by tenant_id (never stores raw API key)."""
         mock_redis.eval = AsyncMock(return_value=[100, 1, 86400])
         with patch.object(rl_module, "redis_client", mock_redis):
-            await consume_tokens("my-secret-api-key", 100)
-        called_key = mock_redis.eval.call_args[0][2]  # KEYS[1] = 3rd positional arg
-        assert "my-secret-api-key" not in called_key
-        assert called_key.startswith("llm_gateway:rl:")
+            await consume_tokens("acme-tenant", 100)
+        called_key = mock_redis.eval.call_args[0][2]
+        assert called_key == "llm_gateway:rl:acme-tenant"
 
     async def test_tokens_remaining_reported_correctly(self, mock_redis):
         mock_redis.eval = AsyncMock(return_value=[2500, 1, 86000])

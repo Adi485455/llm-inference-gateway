@@ -13,6 +13,7 @@ import redis.asyncio as aioredis
 from httpx import ASGITransport, AsyncClient
 
 import app.core.rate_limiter as rl_module
+import app.core.security as sec_module
 import app.services.cache as cache_module
 import app.services.router as router_module
 from app.core.config import settings
@@ -21,6 +22,7 @@ from app.main import app, lifespan
 from app.services.cache import generate_cache_key, get_cached_response, set_cached_response
 from app.services.llm_provider import vLLMProvider
 from app.services.router import ModelProfile
+from scripts.manage_keys import create_key
 
 
 @pytest.fixture
@@ -36,10 +38,11 @@ async def live_redis():
 
     yield client
 
-    # Clean up gateway keys created during integration tests
-    keys = [k async for k in client.scan_iter("llm_gateway:*")]
-    if keys:
-        await client.delete(*keys)
+    # Clean up gateway & apikey keys created during integration tests
+    for pattern in ("llm_gateway:*", "apikey:*"):
+        keys = [k async for k in client.scan_iter(pattern)]
+        if keys:
+            await client.delete(*keys)
     await client.aclose()
 
 
@@ -150,7 +153,7 @@ class TestRedisLuaAndCacheIntegration:
             assert usage.tokens_used == 400
 
     async def test_cache_ttl_expiry(self, live_redis):
-        key = generate_cache_key("test-model", [{"role": "user", "content": "ttl test"}], 0.0, 64)
+        key = generate_cache_key("integ-t", "test-model", [{"role": "user", "content": "ttl test"}], 0.0, 64)
         with (
             patch.object(cache_module, "redis_client", live_redis),
             patch.object(settings, "cache_ttl_seconds", 1),
@@ -165,15 +168,20 @@ class TestRedisLuaAndCacheIntegration:
 class TestGatewayEndToEndWithRealRedisAndFakeModel:
     async def test_full_gateway_miss_then_cache_hit(self, live_redis, fake_vllm_server):
         base_url, get_calls = fake_vllm_server
+        raw_key, _ = await create_key(
+            live_redis,
+            tenant_id="integ-tenant",
+            budget=1000,
+            allowed_tiers=["fast"],
+        )
 
         with (
             patch.object(rl_module, "redis_client", live_redis),
             patch.object(cache_module, "redis_client", live_redis),
+            patch.object(sec_module, "redis_client", live_redis),
             patch("app.main.redis_client", live_redis),
-            patch.object(settings, "gateway_api_key", "integ-gw-secret"),
             patch.object(settings, "vllm_base_url", base_url),
             patch.object(settings, "vllm_model", "fake-llama"),
-            patch.object(settings, "token_budget_per_key", 1000),
         ):
             vllm_provider = vLLMProvider()
             registry = {
@@ -190,7 +198,7 @@ class TestGatewayEndToEndWithRealRedisAndFakeModel:
                 async with lifespan(app), AsyncClient(
                     transport=ASGITransport(app=app), base_url="http://test"
                 ) as client:
-                    headers = {"X-API-Key": "integ-gw-secret"}
+                    headers = {"X-API-Key": raw_key}
                     payload = {"message": "Explain caching", "max_tokens": 100}
 
                     # 1st call: cache miss -> hits fake vLLM server, settles 30 tokens

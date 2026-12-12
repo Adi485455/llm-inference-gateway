@@ -1,13 +1,8 @@
 """
-Redis-backed prompt-level response cache.
+Redis-backed prompt-level response cache, isolated per tenant.
 
-Cache key: SHA-256( JSON{ model, messages, temperature, max_tokens } )
-  – deterministic across restarts / processes
-  – includes generation params so different temperature / token budgets
-    get separate entries
-
-A GET before each inference call gives us the ~15-20 % hit rate on
-repeated / benchmark prompts reported in the README.
+Cache key: llm_gateway:cache:{tenant_id}:{SHA-256(tenant_id, model, messages, temp, max_tokens)}
+Ensures tenants never read or overwrite each other's cached responses.
 """
 
 import hashlib
@@ -21,13 +16,15 @@ logger = logging.getLogger(__name__)
 
 
 def generate_cache_key(
+    tenant_id: str,
     model: str,
     messages: list[dict],
     temperature: float,
     max_tokens: int,
 ) -> str:
-    """Return a stable hex digest that uniquely identifies this request."""
+    """Return a deterministic, tenant-isolated cache key."""
     payload = {
+        "tenant_id": tenant_id,
         "model": model,
         "messages": messages,
         "temperature": temperature,
@@ -35,7 +32,7 @@ def generate_cache_key(
     }
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(serialized.encode()).hexdigest()
-    return f"llm_gateway:cache:{digest}"
+    return f"llm_gateway:cache:{tenant_id}:{digest}"
 
 
 async def get_cached_response(key: str) -> str | None:

@@ -1,32 +1,11 @@
 """
-Token rate limiter backed by Redis with atomic reserve + settle.
+Per-tenant token rate limiter backed by Redis with atomic reserve + settle.
 
-Design
-──────
-Each API key gets a token budget per RATE_LIMIT_WINDOW_SECONDS:
-
-    key   = llm_gateway:rl:{sha256(api_key)[:16]}
-    value = cumulative tokens consumed this window
-    TTL   = seconds until window reset
-
-Two-phase atomic accounting
-───────────────────────────
-1. reserve_tokens(api_key, estimated_tokens)
-   Runs _LUA_CONSUME atomically before calling the LLM.
-   Captures `key`, `reserved_tokens`, and `failed_open` on RateLimitResult.
-
-2. settle_tokens(reservation, actual_tokens)
-   Runs _LUA_SETTLE atomically in a `finally` block against `reservation.key`
-   (the exact same window key reserved from):
-     • ARGV[1] = reserved - actual
-     • If no output was produced (actual_tokens == 0), refunds everything.
-     • If reservation.failed_open is True, skips settlement completely.
-
-Fail-open policy: if Redis is unavailable, requests are allowed through and
-marked `failed_open=True` so settlement is skipped.
+Keys are scoped by `tenant_id` (`llm_gateway:rl:{tenant_id}`), so rotating
+a tenant's API key keeps their exact same `tenant_id` and preserves budget
+usage across rotations.
 """
 
-import hashlib
 import logging
 import time
 
@@ -35,10 +14,6 @@ from app.core.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# Lua scripts — atomic reserve and settle
-# ---------------------------------------------------------------------------
 
 _LUA_CONSUME = """
 local key    = KEYS[1]
@@ -69,10 +44,6 @@ return redis.call('DECRBY', KEYS[1], ARGV[1])
 """
 
 
-# ---------------------------------------------------------------------------
-# Result type
-# ---------------------------------------------------------------------------
-
 class RateLimitResult:
     """
     Encapsulates the outcome of a rate-limit reservation or usage query.
@@ -80,14 +51,14 @@ class RateLimitResult:
 
     __slots__ = (
         "accepted",
-        "tokens_used",
+        "failed_open",
+        "key",
+        "pct_used",
+        "reserved_tokens",
+        "reset_at",
         "tokens_limit",
         "tokens_remaining",
-        "reset_at",
-        "pct_used",
-        "key",
-        "reserved_tokens",
-        "failed_open",
+        "tokens_used",
     )
 
     def __init__(
@@ -116,26 +87,25 @@ class RateLimitResult:
         return self.pct_used >= settings.token_budget_warn_threshold
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-def _rl_key(api_key: str) -> str:
-    """Redis key for a given API key (hashed so the raw key never hits Redis)."""
-    digest = hashlib.sha256(api_key.encode()).hexdigest()[:16]
-    return f"llm_gateway:rl:{digest}"
+def _rl_key(tenant_id: str) -> str:
+    """Redis rate-limit key scoped by tenant_id."""
+    return f"llm_gateway:rl:{tenant_id}"
 
 
-async def consume_tokens(api_key: str, tokens: int) -> RateLimitResult:
+async def consume_tokens(
+    tenant_id: str,
+    tokens: int,
+    budget: int | None = None,
+) -> RateLimitResult:
     """
-    Atomically check the token budget and reserve/consume `tokens` if within limit.
+    Atomically check the tenant's token budget and reserve/consume `tokens`.
     """
-    key = _rl_key(api_key)
-    limit = settings.token_budget_per_key
+    key = _rl_key(tenant_id)
+    limit = budget if budget is not None else settings.token_budget_per_key
     window = settings.rate_limit_window_seconds
 
     try:
-        raw = await redis_client.eval(
+        raw = await redis_client.eval(  # type: ignore[misc]
             _LUA_CONSUME,
             1,
             key,
@@ -167,12 +137,15 @@ async def consume_tokens(api_key: str, tokens: int) -> RateLimitResult:
         )
 
 
-async def reserve_tokens(api_key: str, estimated_tokens: int) -> RateLimitResult:
+async def reserve_tokens(
+    tenant_id: str,
+    estimated_tokens: int,
+    budget: int | None = None,
+) -> RateLimitResult:
     """Reserve `estimated_tokens` before calling the LLM."""
-    return await consume_tokens(api_key, estimated_tokens)
+    return await consume_tokens(tenant_id, estimated_tokens, budget=budget)
 
 
-# Backward-compatible alias
 preflight_check = reserve_tokens
 
 
@@ -182,10 +155,7 @@ async def settle_tokens(
 ) -> RateLimitResult:
     """
     Settle a previous reservation against the exact same window key.
-
-    Charges `actual_tokens` by atomically adjusting by `reserved - actual`.
-    If `actual_tokens == 0` (e.g., provider error or timeout), refunds all
-    reserved tokens. Skips Redis if `reservation.failed_open` is True.
+    Skips Redis if `reservation.failed_open` is True.
     """
     if reservation.failed_open or not reservation.accepted or not reservation.key:
         return reservation
@@ -196,7 +166,7 @@ async def settle_tokens(
 
     try:
         new_used = int(
-            await redis_client.eval(
+            await redis_client.eval(  # type: ignore[misc]
                 _LUA_SETTLE,
                 1,
                 reservation.key,
@@ -218,12 +188,13 @@ async def settle_tokens(
         return reservation
 
 
-async def get_current_usage(api_key: str) -> RateLimitResult:
-    """
-    Return the current token usage without consuming any tokens.
-    """
-    key = _rl_key(api_key)
-    limit = settings.token_budget_per_key
+async def get_current_usage(
+    tenant_id: str,
+    budget: int | None = None,
+) -> RateLimitResult:
+    """Return the current token usage for a tenant without consuming tokens."""
+    key = _rl_key(tenant_id)
+    limit = budget if budget is not None else settings.token_budget_per_key
     window = settings.rate_limit_window_seconds
 
     try:

@@ -10,10 +10,14 @@ to simulate realistic traffic and measure:
 
 Usage
 -----
-    python benchmark.py --url http://127.0.0.1:8000 \\
-                        --key YOUR_GATEWAY_API_KEY \\
-                        --total 200 \\
-                        --concurrency 20 \\
+    # 1. Provision a tenant key in Redis:
+    python scripts/manage_keys.py create --tenant bench --budget 10000000
+
+    # 2. Run the benchmark with the printed tenant key:
+    python benchmark.py --url http://127.0.0.1:8000 \
+                        --key gw_YOUR_TENANT_KEY \
+                        --total 200 \
+                        --concurrency 20 \
                         --warm-fraction 0.20
 
 Requires: httpx, rich  (pip install httpx rich)
@@ -238,7 +242,7 @@ def report(results: list[Result], wall_time: float, cfg: BenchmarkConfig) -> Non
 def parse_args() -> BenchmarkConfig:
     p = argparse.ArgumentParser(description="Benchmark the LLM Inference Gateway")
     p.add_argument("--url", default="http://127.0.0.1:8000", help="Gateway base URL")
-    p.add_argument("--key", required=True, help="Gateway API key (X-API-Key)")
+    p.add_argument("--key", required=True, help="Tenant API key (X-API-Key, created via scripts/manage_keys.py)")
     p.add_argument("--total", type=int, default=200, help="Total requests to send")
     p.add_argument("--concurrency", type=int, default=20, help="Max parallel requests")
     p.add_argument("--warm-fraction", type=float, default=0.20,

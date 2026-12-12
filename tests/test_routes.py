@@ -14,7 +14,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.rate_limiter import RateLimitResult
-from app.core.security import verify_api_key
+from app.core.security import TenantContext, verify_admin_key, verify_api_key
 from app.services.llm_provider import LLMProviderError, ProviderResponse
 from app.services.router import RoutingResult
 
@@ -51,7 +51,13 @@ def routing_result(mock_provider_response) -> RoutingResult:
 def app_client():
     from app.main import app
 
-    app.dependency_overrides[verify_api_key] = lambda: "test-secret-key-for-tests"
+    app.dependency_overrides[verify_api_key] = lambda: TenantContext(
+        tenant_id="test-tenant",
+        budget=10_000,
+        allowed_tiers=["fast", "balanced", "powerful"],
+        key_hash="test-hash",
+    )
+    app.dependency_overrides[verify_admin_key] = lambda: "test-admin-secret-key"
     yield app
     app.dependency_overrides.clear()
 
@@ -266,7 +272,12 @@ class TestChatEndpoint:
                     request=ChatRequest(message="hi"),
                     raw_request=raw_req,
                     response=resp_obj,
-                    api_key="test-secret-key-for-tests",
+                    tenant=TenantContext(
+                        tenant_id="test-tenant",
+                        budget=10_000,
+                        allowed_tiers=["fast", "balanced", "powerful"],
+                        key_hash="test-hash",
+                    ),
                 )
             )
             await started.wait()
@@ -328,7 +339,9 @@ class TestChatEndpoint:
         lock = asyncio.Lock()
         state = {"used": 0, "limit": 1050}
 
-        async def atomic_reserve(api_key: str, estimated: int) -> RateLimitResult:
+        async def atomic_reserve(
+            tenant_id: str, estimated: int, budget: int | None = None
+        ) -> RateLimitResult:
             async with lock:
                 if state["used"] + estimated > state["limit"]:
                     return RateLimitResult(
@@ -413,7 +426,9 @@ class TestChatEndpoint:
     async def test_model_hint_passed_to_router(self, app_client, rl_ok, routing_result):
         captured = {}
 
-        async def fake_route(messages, temperature, max_tokens, model_hint=None, http_client=None):
+        async def fake_route(
+            messages, temperature, max_tokens, model_hint=None, http_client=None, allowed_tiers=None
+        ):
             captured["hint"] = model_hint
             return routing_result
 

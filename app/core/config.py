@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     # --- vLLM backend (self-hosted) ─────────────────────────────────────────
-    vllm_base_url: str = ""                              # e.g. http://localhost:8001/v1
+    vllm_base_url: str = ""
     vllm_model: str = "meta-llama/Llama-3-8b-instruct"
 
     # --- Groq cloud fallback ─────────────────────────────────────────────────
@@ -18,20 +18,19 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     cache_ttl_seconds: int = 300
 
-    # --- Gateway auth ────────────────────────────────────────────────────────
-    gateway_api_key: str
+    # --- Admin auth ──────────────────────────────────────────────────────────
+    # Must be set to access /admin/* routes; when empty, all admin requests
+    # are rejected. Tenant auth uses per-tenant keys stored in Redis.
+    admin_api_key: str = ""
 
     # --- Concurrency / queue ─────────────────────────────────────────────────
-    max_concurrent_requests: int = 10   # simultaneous in-flight LLM calls
-    max_queue_depth: int = 50           # max waiting requests (backpressure)
+    max_concurrent_requests: int = 10
+    max_queue_depth: int = 50
     request_timeout_seconds: float = 60.0
 
     # --- Token rate limiting ─────────────────────────────────────────────────
-    # Total tokens a single API key may consume per window
     token_budget_per_key: int = 100_000
-    # Window length in seconds (default: 24 h)
     rate_limit_window_seconds: int = 86_400
-    # Fraction of budget at which a warning is returned (0.0 – 1.0)
     token_budget_warn_threshold: float = 0.80
 
     model_config = SettingsConfigDict(
@@ -41,4 +40,4 @@ class Settings(BaseSettings):
     )
 
 
-settings = Settings()  # type: ignore[call-arg]
+settings = Settings()

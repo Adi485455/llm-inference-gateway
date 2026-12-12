@@ -1,23 +1,6 @@
 """
-Multi-LLM Router — cost-aware model selection with circuit breakers and automatic fallback.
-
-Model Tiers
-───────────
-  fast      – cheapest, fastest; best for short prompts  (< 500 estimated tokens)
-  balanced  – mid-tier; good for most prompts            (500 – 2 000 tokens)
-  powerful  – most capable; long / complex prompts       (> 2 000 tokens)
-
-Auto-routing Algorithm
-──────────────────────
-1.  Estimate prompt token count.
-2.  Pick the cheapest tier whose threshold fits the prompt tokens.
-3.  Build a fallback chain: [selected_tier, next_tier, ..., last_resort].
-4.  For each tier in the chain:
-      a. Check its CircuitBreaker — if OPEN, skip immediately without waiting.
-      b. Call provider.generate().
-      c. On success: reset breaker to CLOSED and return RoutingResult.
-      d. On LLMProviderError: record failure on breaker, log, and try next tier.
-5.  If every provider is skipped or fails, raise LLMProviderError.
+Multi-LLM Router — cost-aware model selection with circuit breakers,
+per-tenant allowed_tiers filtering, and automatic fallback.
 """
 
 import logging
@@ -39,31 +22,17 @@ from app.services.llm_provider import (
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Model profile
-# ---------------------------------------------------------------------------
-
 @dataclass
 class ModelProfile:
-    """Everything the router needs to know about one LLM backend."""
-    alias: str              # "fast" | "balanced" | "powerful"
-    display_name: str       # printed in logs and responses
-    model_id: str           # model name sent to the API
-    max_input_tokens: int   # hard cap; prompts longer than this skip this tier
-    cost_per_1k: float      # USD per 1 000 tokens (0 = free/local)
+    alias: str
+    display_name: str
+    model_id: str
+    max_input_tokens: int
+    cost_per_1k: float
     provider: "GroqProvider | vLLMProvider"
 
 
-# ---------------------------------------------------------------------------
-# Registry — built lazily from env config
-# ---------------------------------------------------------------------------
-
 def _build_registry() -> dict[str, ModelProfile]:
-    """
-    Construct the live model registry.
-
-    Only adds a tier if the backing provider is configured.
-    """
     registry: dict[str, ModelProfile] = {}
 
     if settings.groq_api_key:
@@ -90,7 +59,7 @@ def _build_registry() -> dict[str, ModelProfile]:
             display_name=f"vLLM {settings.vllm_model}",
             model_id=settings.vllm_model,
             max_input_tokens=32_000,
-            cost_per_1k=0.0,            # self-hosted → free
+            cost_per_1k=0.0,
             provider=vLLMProvider(),
         )
 
@@ -111,33 +80,37 @@ _REGISTRY: dict[str, ModelProfile] = {}
 
 
 def get_registry() -> dict[str, ModelProfile]:
-    """Lazy-load the registry (allows tests to set env vars before import)."""
     global _REGISTRY
     if not _REGISTRY:
         _REGISTRY = _build_registry()
     return _REGISTRY
 
 
-# ---------------------------------------------------------------------------
-# Routing logic
-# ---------------------------------------------------------------------------
-
 _FAST_THRESHOLD = 500
 _BALANCED_THRESHOLD = 2_000
 _TIER_ORDER = ["fast", "balanced", "powerful"]
 
 
-def _select_tier(prompt_tokens: int, hint: str | None) -> list[str]:
+def _select_tier(
+    prompt_tokens: int,
+    hint: str | None,
+    allowed_tiers: list[str] | None = None,
+) -> list[str]:
     """
-    Return an ordered fallback chain of tier aliases.
-
-    If `hint` is a known alias, that tier leads the chain.
-    Otherwise auto-route by prompt length.
+    Return an ordered fallback chain of tier aliases, filtered by `allowed_tiers`.
+    Both primary selection and failover strictly respect `allowed_tiers`.
     """
     registry = get_registry()
+    if allowed_tiers is not None:
+        available = [t for t in _TIER_ORDER if t in registry and t in allowed_tiers]
+    else:
+        available = [t for t in _TIER_ORDER if t in registry]
 
-    if hint and hint in registry:
-        rest = [t for t in _TIER_ORDER if t != hint and t in registry]
+    if not available:
+        return []
+
+    if hint and hint in available:
+        rest = [t for t in available if t != hint]
         return [hint] + rest
 
     if prompt_tokens < _FAST_THRESHOLD:
@@ -147,18 +120,13 @@ def _select_tier(prompt_tokens: int, hint: str | None) -> list[str]:
     else:
         preferred = "powerful"
 
-    chain = [preferred] if preferred in registry else []
-    chain += [t for t in _TIER_ORDER if t != preferred and t in registry]
+    chain = [preferred] if preferred in available else []
+    chain += [t for t in available if t != preferred]
     return chain
 
 
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
-
 class RoutingResult:
-    """Return value from router.route()."""
-    __slots__ = ("response", "tier_used", "fallback_count")
+    __slots__ = ("fallback_count", "response", "tier_used")
 
     def __init__(
         self,
@@ -177,27 +145,26 @@ async def route(
     max_tokens: int,
     model_hint: str | None = None,
     http_client: httpx.AsyncClient | None = None,
+    allowed_tiers: list[str] | None = None,
 ) -> RoutingResult:
-    """
-    Select the best healthy provider and generate a response.
-
-    Uses each tier's CircuitBreaker to skip known-failing backends
-    immediately instead of waiting for timeouts.
-    """
     registry = get_registry()
     prompt_tokens = estimate_tokens_messages(messages)
-    chain = _select_tier(prompt_tokens, model_hint)
+    chain = _select_tier(prompt_tokens, model_hint, allowed_tiers=allowed_tiers)
+
+    if not chain:
+        raise LLMProviderError("No allowed model tiers available for this tenant")
 
     logger.info(
-        "Routing: estimated_tokens=%d hint=%s chain=%s",
+        "Routing: estimated_tokens=%d hint=%s allowed=%s chain=%s",
         prompt_tokens,
         model_hint or "auto",
+        allowed_tiers or "all",
         chain,
     )
 
     last_error: LLMProviderError | None = None
     attempts_failed = 0
-    first_tier = chain[0] if chain else "unknown"
+    first_tier = chain[0]
 
     for idx, alias in enumerate(chain):
         profile = registry[alias]

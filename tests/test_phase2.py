@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.middleware import RequestIDFilter, _request_id_ctx
 from app.core.rate_limiter import RateLimitResult
-from app.core.security import verify_api_key
+from app.core.security import TenantContext, verify_admin_key, verify_api_key
 from app.services.llm_provider import ProviderResponse
 from app.services.router import RoutingResult
 
@@ -22,7 +22,13 @@ from app.services.router import RoutingResult
 def app_client():
     from app.main import app
 
-    app.dependency_overrides[verify_api_key] = lambda: "test-secret-key-for-tests"
+    app.dependency_overrides[verify_api_key] = lambda: TenantContext(
+        tenant_id="test-tenant",
+        budget=10_000,
+        allowed_tiers=["fast", "balanced", "powerful"],
+        key_hash="test-hash",
+    )
+    app.dependency_overrides[verify_admin_key] = lambda: "test-admin-secret-key"
     yield app
     app.dependency_overrides.clear()
 
