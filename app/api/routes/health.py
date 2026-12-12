@@ -1,11 +1,60 @@
-from fastapi import APIRouter
+"""
+Health and readiness probes.
 
-router = APIRouter()
+/health  – liveness   (is the process up?)
+/ready   – readiness  (can it serve traffic? checks Redis + LLM backend)
+"""
+
+import logging
+
+import httpx
+from fastapi import APIRouter, status
+from fastapi.responses import JSONResponse
+
+from app.core.redis_client import redis_client
+from app.core.config import settings
+
+router = APIRouter(tags=["Health"])
+logger = logging.getLogger(__name__)
 
 
-@router.get("/health")
+@router.get("/health", summary="Liveness probe")
 def health_check():
-    return {
-        "status": "ok",
-        "service": "llm-inference-gateway",
-    }
+    return {"status": "ok", "service": "llm-inference-gateway"}
+
+
+@router.get("/ready", summary="Readiness probe – checks Redis and LLM backend")
+async def readiness_check():
+    checks: dict[str, str] = {}
+    healthy = True
+
+    # ── Redis ────────────────────────────────────────────────────────────────
+    try:
+        await redis_client.ping()
+        checks["redis"] = "ok"
+    except Exception as exc:
+        checks["redis"] = f"error: {exc}"
+        healthy = False
+        logger.warning("Readiness: Redis unavailable – %s", exc)
+
+    # ── LLM backend (vLLM or Groq) ───────────────────────────────────────────
+    if settings.vllm_base_url:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(f"{settings.vllm_base_url}/models")
+            checks["llm_backend"] = "ok" if r.is_success else f"http_{r.status_code}"
+            if not r.is_success:
+                healthy = False
+        except Exception as exc:
+            checks["llm_backend"] = f"error: {exc}"
+            healthy = False
+            logger.warning("Readiness: vLLM backend unavailable – %s", exc)
+    else:
+        # Groq is external; skip deep check
+        checks["llm_backend"] = "groq_cloud (not checked)"
+
+    code = status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE
+    return JSONResponse(
+        status_code=code,
+        content={"status": "ready" if healthy else "degraded", "checks": checks},
+    )
