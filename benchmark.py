@@ -25,17 +25,15 @@ Requires: httpx, rich  (pip install httpx rich)
 
 import argparse
 import asyncio
-import json
 import random
 import statistics
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import httpx
 
 try:
     from rich.console import Console
-    from rich.table import Table
 
     console = Console()
 except ImportError:
@@ -86,6 +84,7 @@ class BenchmarkConfig:
     concurrency: int = 20
     warm_fraction: float = 0.20
     timeout: float = 30.0
+    insecure: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +147,7 @@ async def run_benchmark(cfg: BenchmarkConfig) -> list[Result]:
     sem = asyncio.Semaphore(cfg.concurrency)
     limits = httpx.Limits(max_connections=cfg.concurrency + 5, max_keepalive_connections=cfg.concurrency)
 
-    async with httpx.AsyncClient(timeout=cfg.timeout, limits=limits) as client:
+    async with httpx.AsyncClient(timeout=cfg.timeout, limits=limits, verify=not cfg.insecure) as client:
         t_start = time.perf_counter()
         tasks = [_send_one(client, cfg, p, sem) for p in all_prompts]
         results: list[Result] = await asyncio.gather(*tasks)
@@ -248,6 +247,7 @@ def parse_args() -> BenchmarkConfig:
     p.add_argument("--warm-fraction", type=float, default=0.20,
                    help="Fraction of requests using repeated warm prompts (drives cache hits)")
     p.add_argument("--timeout", type=float, default=30.0, help="Per-request HTTP timeout (s)")
+    p.add_argument("--insecure", action="store_true", help="Skip TLS verification (self-signed certs)")
     args = p.parse_args()
     return BenchmarkConfig(
         url=args.url,
@@ -256,6 +256,7 @@ def parse_args() -> BenchmarkConfig:
         concurrency=args.concurrency,
         warm_fraction=args.warm_fraction,
         timeout=args.timeout,
+        insecure=args.insecure,
     )
 
 

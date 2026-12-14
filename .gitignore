@@ -16,3 +16,9 @@ __pycache__/
 # Editor and operating system files
 .DS_Store
 .vscode/
+
+# Local TLS certificates & private keys (never commit)
+certs/
+*.key
+*.pem
+*.crt

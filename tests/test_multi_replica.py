@@ -125,6 +125,8 @@ class TestMultiReplicaDeploymentConfigs:
         compose = (root / "docker-compose.yml").read_text()
         prom = (root / "prometheus.yml").read_text()
 
+        assert "listen 443 ssl;" in nginx
+        assert "return 403" in nginx
         assert "gateway-1:8000" in nginx
         assert "gateway-2:8000" in nginx
         assert "proxy_buffering off;" in nginx
@@ -137,6 +139,8 @@ class TestMultiReplicaDeploymentConfigs:
         assert "gateway-2:" in compose
         assert "REPLICA_COUNT" in compose
         assert "nginx:" in compose
+        assert "internal: true" in compose
+        assert "6379:6379" not in compose
 
         assert "gateway-1:8000" in prom
         assert "gateway-2:8000" in prom
