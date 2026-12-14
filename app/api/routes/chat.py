@@ -179,10 +179,16 @@ async def chat_completion(
             return StreamingResponse(
                 replay_sse(),
                 media_type="text/event-stream",
-                headers=_rl_headers(rl_info),
+                headers={
+                    **_rl_headers(rl_info),
+                    "X-Cache-Status": "HIT",
+                    "X-Tier-Used": "cache",
+                },
             )
 
         response.headers.update(_rl_headers(rl_info))
+        response.headers["X-Cache-Status"] = "HIT"
+        response.headers["X-Tier-Used"] = "cache"
         return ChatResponse(
             model="cached",
             tier_used="cache",
@@ -350,6 +356,8 @@ async def chat_completion(
         )
 
     response.headers.update(_rl_headers(rl_info))
+    response.headers["X-Cache-Status"] = "MISS"
+    response.headers["X-Tier-Used"] = result.tier_used
 
     return ChatResponse(
         model=prov.model,
@@ -552,6 +560,10 @@ async def _handle_streaming(
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers=_rl_headers(rl_info),
+        headers={
+            **_rl_headers(rl_info),
+            "X-Cache-Status": "MISS",
+            "X-Tier-Used": session.tier_used,
+        },
         background=BackgroundTask(cleanup),
     )

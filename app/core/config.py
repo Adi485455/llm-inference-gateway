@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = 86_400
     token_budget_warn_threshold: float = 0.80
 
+    # --- Public Render demo ──────────────────────────────────────────────────
+    demo_api_key: str = ""
+    demo_token_budget: int = 10_000
+    demo_max_tokens: int = 256
+    demo_rpm_limit: int = 10
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
