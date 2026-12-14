@@ -6,12 +6,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.chat import router as chat_router
+from app.api.routes.demo import router as demo_router
 from app.api.routes.health import router as health_router
 from app.api.routes.metrics import prom_router
 from app.api.routes.metrics import router as metrics_router
 from app.core.config import settings
 from app.core.middleware import MaxBodySizeMiddleware, RequestIDFilter, RequestIDMiddleware
 from app.core.redis_client import redis_client
+from app.core.security import hash_api_key
 
 
 def _configure_logging() -> None:
@@ -32,10 +34,29 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import json
+
     app.state.http = httpx.AsyncClient(
         timeout=httpx.Timeout(60, connect=5),
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
     )
+
+    if settings.demo_api_key:
+        try:
+            key_hash = hash_api_key(settings.demo_api_key)
+            demo_record = {
+                "tenant_id": "public-demo",
+                "status": "active",
+                "budget": settings.demo_token_budget,
+                "allowed_tiers": ["fast", "balanced"],
+            }
+            await redis_client.set(f"apikey:{key_hash}", json.dumps(demo_record))
+            logger.info(
+                "Seeded public-demo tenant key (budget=%d, tiers=fast,balanced)",
+                settings.demo_token_budget,
+            )
+        except Exception as exc:
+            logger.warning("Could not seed DEMO_API_KEY in Redis on startup: %s", exc)
     logger.info(
         "Starting %s (env=%s, vllm_url=%s)",
         settings.app_name,
@@ -83,6 +104,7 @@ if settings.cors_origins:
             ],
         )
 
+app.include_router(demo_router)
 app.include_router(health_router)
 app.include_router(chat_router)
 app.include_router(metrics_router)
