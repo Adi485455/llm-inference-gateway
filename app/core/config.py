@@ -6,18 +6,42 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
 
-    groq_api_key: str
-    groq_model: str = "openai/gpt-oss-20b"
+    # --- vLLM backend (self-hosted) ─────────────────────────────────────────
+    vllm_base_url: str = ""
+    vllm_model: str = "meta-llama/Llama-3-8b-instruct"
+
+    # --- Groq cloud fallback ─────────────────────────────────────────────────
+    groq_api_key: str = ""
+    groq_model: str = "llama3-8b-8192"
+
+    # --- Redis ───────────────────────────────────────────────────────────────
+    redis_url: str = "redis://localhost:6379/0"
+    cache_ttl_seconds: int = 300
+
+    # --- Admin & Metrics auth ────────────────────────────────────────────────
+    admin_api_key: str = ""
+    metrics_api_key: str = ""
+
+    # --- Security / HTTP hardening ───────────────────────────────────────────
+    max_request_body_bytes: int = 131_072   # 128 KB
+    cors_origins: str = ""                  # comma-separated; empty = CORS disabled
+
+    # --- Concurrency / queue ─────────────────────────────────────────────────
+    replica_count: int = 1              # number of gateway replicas behind LB
+    max_concurrent_requests: int = 10   # cluster-wide simultaneous LLM calls
+    max_queue_depth: int = 50           # cluster-wide max waiting requests
+    request_timeout_seconds: float = 60.0
+
+    # --- Token rate limiting ─────────────────────────────────────────────────
+    token_budget_per_key: int = 100_000
+    rate_limit_window_seconds: int = 86_400
+    token_budget_warn_threshold: float = 0.80
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
-    redis_url: str = "redis://localhost:6379/0"
-    cache_ttl_seconds: int = 300
-    gateway_api_key: str
-    max_concurrent_requests: int = 5
 
 
 settings = Settings()
