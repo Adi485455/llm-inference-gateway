@@ -1,106 +1,81 @@
 # LLM Inference Gateway
 
-A **production-grade API gateway** sitting in front of a self-hosted [vLLM](https://github.com/vllm-project/vllm) server and Groq cloud tiers. Built with **FastAPI**, **Redis**, **asyncio**, and **Prometheus** to keep latency predictable, enforce per-key token budgets, and maintain high availability under load.
+A **production-hardened API gateway** sitting in front of a self-hosted [vLLM](https://github.com/vllm-project/vllm) server and Groq cloud tiers. Built with **FastAPI**, **Redis**, **Nginx**, **asyncio**, and **Prometheus** for predictable latency, multi-tenant token governance, SSE streaming, and horizontal scaling.
 
 ---
 
-## Highlights & Benchmark Claims
+## Core Capabilities
 
-| Metric | Value |
-|---|---|
-| Sustained throughput | ~8–10 req/s |
-| Median latency (P50) | < 800 ms under load |
-| P95 latency improvement (cached vs uncached baseline) | ~10–15 % |
-| Redis cache hit rate (benchmark prompts) | ~15–20 % |
-| Unit & integration test suite | 86 tests passing (`pytest`) |
-
----
-
-## Key Capabilities
-
-### 1 · Bounded Request Queue + Backpressure
-`BoundedQueue` (`app/core/queue.py`) wraps an `asyncio.Semaphore` with an explicit waiting-request counter. When both `MAX_CONCURRENT_REQUESTS` and `MAX_QUEUE_DEPTH` are saturated, new requests fail fast with `HTTP 429` + `Retry-After: 2` instead of piling up until client timeouts.
-
-### 2 · Redis Prompt-Level Caching
-Deterministic `SHA-256(model + messages + temperature + max_tokens)` cache key (`app/services/cache.py`). Cache hits return in ~5 ms; Redis outages degrade gracefully (logged as a warning and treated as a miss) so inference never stops.
-
-### 3 · Atomic Token Rate Limiting & Pre-Limit Alerts
-Per-API-key token budgets backed by an **atomic Redis Lua script** (`app/core/rate_limiter.py`) to eliminate TOCTOU race conditions under concurrency:
-- **Pre-flight check:** Estimates input + max completion tokens before calling the LLM; rejects early with `HTTP 429` if exhausted.
-- **Exact post-response debit:** Debits the delta using provider-reported `usage.total_tokens`.
-- **Standard headers on every response:** `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, plus `X-Token-Budget-Warning: true` once usage reaches 80% (`TOKEN_BUDGET_WARN_THRESHOLD`).
-
-### 4 · Cost-Aware Multi-LLM Routing + Circuit Breakers
-`app/services/router.py` routes prompts across 3 model tiers (`fast` → Groq Llama3-8B, `balanced` → Groq Llama3-70B, `powerful` → self-hosted vLLM) by estimated prompt length (or explicit `model` hint).
-- **Automatic fallback chain:** If the selected tier fails with `LLMProviderError`, the router automatically retries the next available tier.
-- **Per-provider Circuit Breaker** (`app/core/circuit_breaker.py`): Trips `OPEN` after 5 consecutive failures, skips the failing provider immediately for 30 s (preserving P95 latency), probes once in `HALF_OPEN`, and resets to `CLOSED` on success.
-
-### 5 · Production Observability
-- **Request-ID tracing** (`app/core/middleware.py`): `RequestIDMiddleware` + `RequestIDFilter` attaches an 8-char UUID to every log record via `ContextVar` and returns `X-Request-ID` on every HTTP response.
-- **Prometheus `/metrics`** (`app/core/prometheus_metrics.py`): Exposes `gateway_requests_total`, `gateway_request_duration_seconds`, `gateway_cache_hits_total`, `gateway_cache_misses_total`, `gateway_tokens_total`, `gateway_queue_depth`, `gateway_circuit_breaker_open`, `gateway_rate_limited_total`, and `gateway_fallback_total`.
-- **Admin JSON endpoints:** `GET /admin/metrics` (P50/P95/P99 latencies, counters, queue depth, circuit breaker states) and `GET /admin/my-usage` (caller's token budget status).
+* **Multi-Replica Admission Control & Deadlines:** `BoundedQueue` (`app/core/queue.py`) divides `MAX_CONCURRENT_REQUESTS` and `MAX_QUEUE_DEPTH` across `REPLICA_COUNT`, shedding excess load immediately with `HTTP 429` (`Retry-After: 2`). Every upstream call is bounded by a single overall `REQUEST_TIMEOUT_SECONDS` deadline (`HTTP 504`).
+* **Per-Tenant API Keys & Isolation:** Keys are stored in Redis as `apikey:{sha256}` via `scripts/manage_keys.py` (`create`, `revoke`, `rotate`). Key lookup **never fails open** (`HTTP 503` if Redis is down, `HTTP 401` if invalid/revoked). Rotating a key preserves `tenant_id` so budget usage is not reset.
+* **Atomic Token Accounting:** Cache hits return *before* reserving tokens. On cache misses, an atomic Redis Lua script reserves `estimated_prompt + max_tokens` and settles actual usage in a `finally` block (shielded via `asyncio.shield` on client disconnect, with an estimate fallback if upstream omits `usage`). Emits `X-RateLimit-*` headers and `X-Token-Budget-Warning: true` at 80% usage.
+* **Tenant-Scoped Caching & Bypass:** Deterministic `SHA-256(tenant_id, model, messages[], temperature, max_tokens)` in Redis (fails open on Redis errors). Supports `bypass_cache: true` and `Cache-Control: no-store` to skip both cache read and write.
+* **Cost-Aware Multi-LLM Routing & Distributed Circuit Breakers:** Routes across `fast`, `balanced`, and `powerful` (vLLM) tiers filtered by each tenant's `allowed_tiers` on both primary selection and failover. Circuit breakers (`app/core/circuit_breaker.py`) share state across replicas in Redis using `redis.call('TIME')` and a single `HALF_OPEN` probe lease, with automatic local fallback if Redis is down.
+* **SSE Streaming (`stream=true`):** Streams `text/event-stream` (`stream_options: {"include_usage": true}`), pulls the first upstream event before returning `StreamingResponse` (so early failures return `502`/`504` and allow pre-first-chunk failover), emits `event: error` without `[DONE]` on mid-stream failures, replays cache hits as SSE, and releases queue slots / settles tokens on disconnect.
+* **HTTP Hardening & TLS Termination:** Nginx (`nginx.conf`) terminates TLS (`443 ssl`), rejects plain HTTP API/admin/metrics requests with `HTTP 403` (never redirecting unencrypted API keys), disables `proxy_buffering` for SSE, and sets `proxy_connect_timeout 2s` + `proxy_next_upstream error timeout` (never retrying `POST` after bytes are sent). Pure ASGI `MaxBodySizeMiddleware` enforces `MAX_REQUEST_BODY_BYTES` on actual bytes received (including chunked requests).
+* **Observability:** `RequestIDMiddleware` (`ContextVar`-backed `X-Request-ID` log correlation), `GET /admin/metrics` (`ADMIN_API_KEY`), `GET /admin/my-usage` (`ADMIN_API_KEY`), `GET /metrics` Prometheus exposition (`METRICS_API_KEY`), and `/health` + `/ready` probes.
 
 ---
 
 ## Architecture
 
-```
-Client Application
-       │
-       ▼  POST /v1/chat/completions (X-API-Key)
-┌──────────────────────────────────────────────────────────┐
-│ FastAPI Gateway  [RequestIDMiddleware → X-Request-ID]    │
-│  1. verify_api_key (timing-safe secrets.compare_digest)  │
-│  2. Token pre-flight check (Redis Lua atomic script)     │
-│  3. Redis Cache Lookup (SHA-256 key, fail-open)          │
-│       ├─ HIT  ──► Return cached JSON + RL headers        │
-│       └─ MISS ──► 4. BoundedQueue.acquire()              │
-│                        ├─ FULL ──► HTTP 429 Retry-After  │
-│                        └─ SLOT ──► 5. Multi-LLM Router   │
-│                                     ├─ CircuitBreaker    │
-│                                     ├─ fast / balanced   │
-│                                     └─ powerful (vLLM)   │
-│                        6. Exact token delta debit        │
-│                        7. Redis cache write              │
-│                        8. Prometheus + P95 telemetry     │
-└──────────────────────────────────────────────────────────┘
+```text
+Client (HTTPS :443; plain HTTP :80 API calls -> 403)
+  │
+  ▼
+Nginx Reverse Proxy (TLS termination, proxy_buffering off, proxy_connect_timeout 2s)
+  │
+  ├──► gateway-1 (:8000) ──┐
+  └──► gateway-2 (:8000) ──┼──► [gateway_egress] ──► Groq Cloud API (fast / balanced)
+                           │
+                    [backend_internal (internal: true, no host ports)]
+                           │
+                           ├──► Redis 7 (AOF persistence: apikey:*, cache:*, rl:*, cb:*)
+                           └──► vLLM Server (powerful, optional GPU backend)
 ```
 
 ---
 
 ## Project Structure
 
-```
+```text
 llm-inference-gateway/
 ├── app/
 │   ├── api/routes/
-│   │   ├── chat.py                # POST /v1/chat/completions
+│   │   ├── chat.py                # POST /v1/chat/completions (JSON & SSE streaming)
 │   │   ├── health.py              # GET /health, GET /ready
 │   │   └── metrics.py             # GET /admin/metrics, /admin/my-usage, /metrics
 │   ├── core/
-│   │   ├── circuit_breaker.py     # Per-provider CLOSED/OPEN/HALF_OPEN state machine
+│   │   ├── circuit_breaker.py     # Redis TIME distributed circuit breaker + local fallback
 │   │   ├── config.py              # Pydantic Settings
-│   │   ├── metrics.py             # In-process P50/P95/P99 latency & counter store
-│   │   ├── middleware.py          # RequestIDMiddleware + RequestIDFilter
+│   │   ├── metrics.py             # Bounded deque(maxlen=10_000) P50/P95/P99 store
+│   │   ├── middleware.py          # RequestIDMiddleware + MaxBodySizeMiddleware (ASGI)
 │   │   ├── prometheus_metrics.py  # Prometheus Counter/Gauge/Histogram definitions
-│   │   ├── queue.py               # BoundedQueue (semaphore + queue-depth backpressure)
-│   │   ├── rate_limiter.py        # Atomic Redis Lua token budget limiter
+│   │   ├── queue.py               # BoundedQueue divided across REPLICA_COUNT
+│   │   ├── rate_limiter.py        # Atomic Redis Lua reserve/settle token budgets
 │   │   ├── redis_client.py        # Async Redis pool
-│   │   ├── security.py            # Timing-safe X-API-Key verification
+│   │   ├── security.py            # Tenant X-API-Key, ADMIN_API_KEY, METRICS_API_KEY
 │   │   └── token_counter.py       # Fast char-based token estimation
-│   ├── schemas/
-│   │   └── chat.py                # ChatRequest, ChatResponse, TokenUsage, RateLimitInfo
+│   ├── schemas/chat.py            # ChatRequest (max_tokens <= 2048), ChatResponse, etc.
 │   ├── services/
-│   │   ├── cache.py               # SHA-256 cache lookup/write with graceful degradation
-│   │   ├── llm_provider.py        # vLLMProvider + GroqProvider + ProviderResponse
-│   │   └── router.py              # Cost-aware 3-tier router + fallback + circuit breakers
-│   └── main.py                    # FastAPI app, logging filter, middleware, lifespan
-├── tests/                         # 86 unit & integration tests (pytest)
-├── benchmark.py                   # Async load/latency benchmark
-├── PROJECT_KNOWLEDGE_AND_UPDATES.md # Complete architecture guide & change rationale
+│   │   ├── cache.py               # Tenant-isolated SHA-256 cache (fail-open)
+│   │   ├── llm_provider.py        # vLLMProvider + GroqProvider (shared httpx client)
+│   │   └── router.py              # Cost-aware router + pre-chunk stream failover
+│   └── main.py                    # FastAPI app, lifespan httpx pool, optional CORS
+├── benchmarks/
+│   ├── baseline.md                # Pre-hardening benchmark (simulated 200 ms upstream)
+│   └── post_hardening.md          # Post-hardening TLS + 2-replica benchmark (simulated)
+├── scripts/
+│   ├── manage_keys.py             # CLI: create, revoke, rotate tenant API keys
+│   └── soak_test.py               # Sustained load + memory/error soak runner
+├── tests/                         # 140 unit, real-Redis integration, and disconnect tests
+├── .github/workflows/ci.yml       # Ruff, mypy, and pytest with redis:7-alpine
+├── benchmark.py                   # Async latency/throughput benchmark CLI
+├── docker-compose.yml             # Redis (internal), 2 gateway replicas, Nginx TLS
+├── nginx.conf                     # TLS termination, HTTP 403 API guard, SSE proxy
+├── prometheus.yml                 # Multi-replica scrape config using METRICS_API_KEY
 ├── Dockerfile
-├── docker-compose.yml
-├── pytest.ini
+├── pyproject.toml                 # Ruff & mypy configuration
 ├── requirements.txt
 ├── requirements-dev.txt
 └── .env.example
@@ -108,7 +83,9 @@ llm-inference-gateway/
 
 ---
 
-## Getting Started
+## Setup & Deployment
+
+### 1. Local Python Setup
 
 ```bash
 git clone https://github.com/Adi485455/llm-inference-gateway.git
@@ -116,40 +93,88 @@ cd llm-inference-gateway
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Set ADMIN_API_KEY and GROQ_API_KEY and/or VLLM_BASE_URL in .env
+# Set ADMIN_API_KEY, METRICS_API_KEY, and GROQ_API_KEY and/or VLLM_BASE_URL in .env
 ```
 
-Provision a per-tenant API key in Redis (printed once):
+Start Redis, provision a tenant key, and run the gateway:
 
 ```bash
+brew services start redis          # or run Redis via Docker
 python scripts/manage_keys.py create --tenant acme --budget 100000 --tiers fast,balanced,powerful
-```
-
-Start Redis and the gateway:
-
-```bash
-brew services start redis          # or: docker run -d -p 6379:6379 redis:7-alpine
 uvicorn app.main:app --reload
 ```
 
-Or run the entire stack with Docker Compose:
+### 2. Multi-Replica Docker Compose (Nginx TLS + Private Redis)
+
+Generate a self-signed certificate locally (`certs/` is gitignored; never commit private keys):
 
 ```bash
-docker compose up --build
+mkdir -p certs
+openssl req -x509 -nodes -newkey rsa:2048 \
+  -keyout certs/gateway.key -out certs/gateway.crt -days 365 -subj "/CN=localhost"
+docker compose up -d --build
+```
+
+Provision a tenant key inside the private `redis` container (which exposes no host ports):
+
+```bash
+docker compose exec redis redis-cli PING
+# Or run manage_keys.py against your configured Redis instance
+```
+
+### 3. Tenant Key Management
+
+```bash
+# Create key (raw key is printed once; only SHA-256 hash is stored in Redis)
+python scripts/manage_keys.py create --tenant acme --budget 100000 --tiers fast,balanced
+
+# Rotate key (issues new key, revokes old key immediately, keeps tenant_id & budget usage)
+python scripts/manage_keys.py rotate --key gw_OLD_KEY
+
+# Revoke key
+python scripts/manage_keys.py revoke --key gw_KEY_TO_REVOKE
 ```
 
 ---
 
 ## Running Tests & Benchmarks
 
-```bash
-# Install dev dependencies & run all 86 tests (no live Redis or LLM key required)
-pip install -r requirements-dev.txt
-pytest tests/ -v
+### Automated Tests, Lint & Type-Check
 
-# Run the async latency benchmark against a running gateway with a tenant key
-python benchmark.py --url http://127.0.0.1:8000 --key gw_YOUR_TENANT_KEY --total 200 --concurrency 20 --warm-fraction 0.20
+```bash
+pip install -r requirements-dev.txt
+ruff check app/ tests/ scripts/ benchmark.py
+mypy app/
+pytest tests/ -v
 ```
+
+The test suite contains **140 tests** covering unit invariants, live Redis Lua scripts & TTL expiry (`tests/integration/`), real `uvicorn` TCP streaming disconnect cleanup, Nginx config checks, and tenant isolation.
+
+### Latency Benchmark & Smoke Soak
+
+```bash
+# Run against HTTPS Nginx endpoint (use --insecure for local self-signed certs)
+python benchmark.py --url https://127.0.0.1 --key gw_YOUR_TENANT_KEY \
+  --total 120 --concurrency 30 --warm-fraction 0.20 --insecure
+
+# Soak test (default 3 hours = 10800s)
+python scripts/soak_test.py --url https://127.0.0.1 --key gw_YOUR_TENANT_KEY \
+  --admin-key YOUR_ADMIN_KEY --duration-seconds 10800 --concurrency 10 --insecure
+```
+
+#### Recorded Benchmark Summary *(Simulated Upstream — No GPU)*
+
+All numbers below were measured on macOS against a **simulated OpenAI-compatible upstream** (`200 ms` fixed delay, `--warm-fraction 0.20`, starting from an **empty Redis cache**):
+
+| Concurrency | Baseline (`1` replica, HTTP) | Post-Hardening (`2` replicas, Nginx, TLS) |
+|---|---|---|
+| **1** (`n=40`) | `4.98 req/s`, P50 `222 ms`, P95 `227 ms`, `0` errors | `4.73 req/s`, P50 `219 ms`, P95 `236 ms`, `0` errors |
+| **10** (`n=120`) | `46.14 req/s`, P50 `222 ms`, P95 `263 ms`, `0` errors | `47.72 req/s`, P50 `222 ms`, P95 `256 ms`, `0` errors |
+| **30** (`n=120`) | `40.89 req/s`, P50 `780 ms`, P95 `856 ms`, `0` errors | `46.11 req/s`, P50 `624 ms`, P95 `718 ms`, `0` errors |
+| **60** (`n=120`) | `36.65 req/s`, P50 `1577 ms`, P95 `1680 ms`, `0` errors | `49.49 req/s`, P50 `1230 ms`, P95 `1341 ms`, `2` (`429` backpressure) |
+
+See [benchmarks/baseline.md](benchmarks/baseline.md) and [benchmarks/post_hardening.md](benchmarks/post_hardening.md) for full details.  
+**Soak status:** Only a **20-second smoke soak** (`805/805` OK, `0` errors, steady `~53 MiB` per gateway container) has been executed; a multi-hour soak has not yet been run.
 
 ---
 
@@ -158,11 +183,21 @@ python benchmark.py --url http://127.0.0.1:8000 --key gw_YOUR_TENANT_KEY --total
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/health` | None | Liveness probe |
-| `GET` | `/ready` | None | Readiness probe (checks Redis `PING` + vLLM `/models`) |
-| `POST` | `/v1/chat/completions` | Tenant `X-API-Key` | Chat completion with tenant-scoped caching, queue backpressure, token limits, and multi-LLM routing |
-| `GET` | `/admin/metrics` | `ADMIN_API_KEY` | Counters, P50/P95/P99 latency, cache hit rate, queue depth, circuit breaker states |
-| `GET` | `/admin/my-usage` | `ADMIN_API_KEY` | Token consumption, remaining budget, and warning status for a `tenant_id` |
-| `GET` | `/metrics` | `METRICS_API_KEY` | Prometheus text exposition format (`Authorization: Bearer` or `X-API-Key`; see `prometheus.yml`) |
+| `GET` | `/ready` | None | Readiness probe (Redis `PING` + vLLM `/models`) |
+| `POST` | `/v1/chat/completions` | Tenant `X-API-Key` | Chat completion (JSON or `stream=true` SSE) |
+| `GET` | `/admin/metrics` | `ADMIN_API_KEY` | Per-replica JSON counters, P50/P95/P99, queue, breakers |
+| `GET` | `/admin/my-usage` | `ADMIN_API_KEY` | Token budget status for a `tenant_id` |
+| `GET` | `/metrics` | `METRICS_API_KEY` | Prometheus exposition (`Bearer` or `X-API-Key`) |
+
+---
+
+## Known Limitations
+
+* **Simulated upstream benchmarks only:** No live NVIDIA GPU / vLLM benchmark has been run yet; all recorded benchmarks use a `200 ms` simulated upstream.
+* **Short smoke soak only:** Only a 20-second smoke soak was executed locally; a multi-hour soak test remains to be run on a staging/cloud host.
+* **Per-replica `/admin/metrics`:** `GatewayMetrics` (`deque(maxlen=10_000)`) is in-process per replica; use Prometheus `/metrics` (`prometheus.yml`) for cluster-wide aggregation.
+* **Exact-match caching only:** Semantic similarity caching is not implemented.
+* **No OpenTelemetry or CI container scan:** Request tracing uses `X-Request-ID` in logs; OpenTelemetry span export and CI image vulnerability scanning are not implemented.
 
 ---
 
