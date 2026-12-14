@@ -129,7 +129,8 @@ class TestMultiReplicaDeploymentConfigs:
         assert "gateway-2:8000" in nginx
         assert "proxy_buffering off;" in nginx
         assert "proxy_read_timeout 90s;" in nginx
-        assert "proxy_next_upstream error;" in nginx
+        assert "proxy_connect_timeout 2s;" in nginx
+        assert "proxy_next_upstream error timeout;" in nginx
         assert "non_idempotent" not in nginx
 
         assert "gateway-1:" in compose
