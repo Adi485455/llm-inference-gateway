@@ -144,8 +144,8 @@ _DEMO_HTML = """<!DOCTYPE html>
       <div class="controls">
         <select id="tier">
           <option value="auto">Tier: Auto (cost-aware)</option>
-          <option value="fast">Tier: Fast (Llama3-8B)</option>
-          <option value="balanced">Tier: Balanced (Llama3-70B)</option>
+          <option value="fast">Tier: Fast</option>
+          <option value="balanced">Tier: Balanced</option>
         </select>
         <label class="chk"><input type="checkbox" id="bypass" /> Bypass cache</label>
         <button id="send">Send Prompt</button>

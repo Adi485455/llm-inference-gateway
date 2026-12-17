@@ -50,7 +50,7 @@ def default_tenant() -> TenantContext:
 def mock_provider_response() -> ProviderResponse:
     return ProviderResponse(
         text="This is a test response from the LLM.",
-        model="llama3-8b-8192",
+        model="openai/gpt-oss-20b",
         prompt_tokens=15,
         completion_tokens=25,
         total_tokens=40,

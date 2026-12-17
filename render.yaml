@@ -9,6 +9,10 @@ services:
         value: production
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_MODEL_FAST
+        value: "openai/gpt-oss-20b"
+      - key: GROQ_MODEL_BALANCED
+        value: "openai/gpt-oss-120b"
       - key: REDIS_URL
         sync: false
       - key: ADMIN_API_KEY

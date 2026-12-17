@@ -5,7 +5,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
 import pytest
@@ -67,14 +67,23 @@ class TestRenderConfigAndStartup:
         assert "${PORT:-8000}" in dockerfile
 
     async def test_ready_and_demo_key_seeded_without_vllm(self, demo_redis):
+        groq_ok = MagicMock()
+        groq_ok.is_success = True
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "data": [{"id": "openai/gpt-oss-20b"}, {"id": "openai/gpt-oss-120b"}]
+        }
+
         with (
             patch("app.main.redis_client", demo_redis),
             patch.object(health_module, "redis_client", demo_redis),
             patch.object(settings, "vllm_base_url", ""),
+            patch.object(settings, "groq_api_key", "test-groq-key"),
             patch.object(settings, "demo_api_key", "gw_public_demo_key"),
             patch.object(settings, "demo_token_budget", 5000),
         ):
             async with lifespan(app):
+                app.state.http.get = AsyncMock(return_value=groq_ok)
                 raw = await demo_redis.get(f"apikey:{hash_api_key('gw_public_demo_key')}")
                 assert raw is not None
                 rec = json.loads(raw)
@@ -89,6 +98,43 @@ class TestRenderConfigAndStartup:
                 assert h.status_code == 200
                 assert r.status_code == 200
                 assert r.json()["status"] == "ready"
+                assert r.json()["checks"]["llm_backend"] == "ok"
+
+    async def test_ready_reports_clear_error_when_groq_model_unavailable(self, demo_redis):
+        groq_missing = MagicMock()
+        groq_missing.is_success = True
+        groq_missing.status_code = 200
+        groq_missing.json.return_value = {"data": [{"id": "openai/gpt-oss-20b"}]}
+
+        with (
+            patch("app.main.redis_client", demo_redis),
+            patch.object(health_module, "redis_client", demo_redis),
+            patch.object(settings, "vllm_base_url", ""),
+            patch.object(settings, "groq_api_key", "test-groq-key"),
+            patch.object(settings, "groq_model_fast", "openai/gpt-oss-20b"),
+            patch.object(settings, "groq_model_balanced", "decommissioned-model-xyz"),
+        ):
+            async with lifespan(app):
+                app.state.http.get = AsyncMock(return_value=groq_missing)
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    r = await client.get("/ready")
+
+        assert r.status_code == 503
+        body = r.json()
+        assert body["status"] == "degraded"
+        assert "model_not_available" in body["checks"]["llm_backend"]
+        assert "decommissioned-model-xyz" in body["checks"]["llm_backend"]
+
+    def test_router_reads_groq_model_env_vars(self):
+        with (
+            patch.object(settings, "groq_api_key", "test-key"),
+            patch.object(settings, "vllm_base_url", ""),
+            patch.object(settings, "groq_model_fast", "custom-fast-model"),
+            patch.object(settings, "groq_model_balanced", "custom-balanced-model"),
+        ):
+            reg = router_module._build_registry()
+        assert reg["fast"].model_id == "custom-fast-model"
+        assert reg["balanced"].model_id == "custom-balanced-model"
 
 
 class TestDemoPageSecurityAndBehavior:

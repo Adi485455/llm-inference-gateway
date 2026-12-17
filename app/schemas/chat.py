@@ -107,7 +107,7 @@ class RateLimitInfo(BaseModel):
 # ---------------------------------------------------------------------------
 
 class ChatResponse(BaseModel):
-    model: str                      # e.g. "llama3-8b-8192"
+    model: str                      # e.g. "openai/gpt-oss-20b"
     tier_used: str | None = None    # "fast" | "balanced" | "powerful"
     response: str
     cached: bool = False
