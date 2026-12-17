@@ -178,7 +178,7 @@ class GroqProvider:
 
     def __init__(self, model: str | None = None) -> None:
         self.api_key = settings.groq_api_key
-        self.model = model or settings.groq_model
+        self.model = model or settings.groq_model_fast
         logger.info("GroqProvider ready – model=%s", self.model)
 
     async def generate(

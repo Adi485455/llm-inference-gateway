@@ -93,7 +93,7 @@ cd llm-inference-gateway
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Set ADMIN_API_KEY, METRICS_API_KEY, and GROQ_API_KEY and/or VLLM_BASE_URL in .env
+# Set ADMIN_API_KEY, METRICS_API_KEY, GROQ_API_KEY, GROQ_MODEL_FAST, GROQ_MODEL_BALANCED, and/or VLLM_BASE_URL in .env
 ```
 
 Start Redis, provision a tenant key, and run the gateway:
@@ -183,7 +183,7 @@ See [benchmarks/baseline.md](benchmarks/baseline.md) and [benchmarks/post_harden
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/health` | None | Liveness probe |
-| `GET` | `/ready` | None | Readiness probe (Redis `PING` + vLLM `/models`) |
+| `GET` | `/ready` | None | Readiness probe (Redis `PING` + vLLM `/models` or Groq `/models` availability check for `GROQ_MODEL_FAST` & `GROQ_MODEL_BALANCED`) |
 | `POST` | `/v1/chat/completions` | Tenant `X-API-Key` | Chat completion (JSON or `stream=true` SSE) |
 | `GET` | `/admin/metrics` | `ADMIN_API_KEY` | Per-replica JSON counters, P50/P95/P99, queue, breakers |
 | `GET` | `/admin/my-usage` | `ADMIN_API_KEY` | Token budget status for a `tenant_id` |

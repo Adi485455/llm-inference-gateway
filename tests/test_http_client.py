@@ -55,7 +55,7 @@ class TestSharedClientInProviders:
             await _post(mock_client, "http://example.com", {}, {})
 
     async def test_groq_provider_requires_client(self):
-        provider = GroqProvider(model="llama3-8b-8192")
+        provider = GroqProvider(model="openai/gpt-oss-20b")
         with pytest.raises(LLMProviderError, match="Shared HTTP client"):
             await provider.generate([{"role": "user", "content": "hi"}], client=None)
 

@@ -43,19 +43,19 @@ def _build_registry() -> dict[str, ModelProfile]:
     if settings.groq_api_key:
         registry["fast"] = ModelProfile(
             alias="fast",
-            display_name="Groq Llama3-8B",
-            model_id="llama3-8b-8192",
+            display_name=f"Groq ({settings.groq_model_fast})",
+            model_id=settings.groq_model_fast,
             max_input_tokens=8_000,
             cost_per_1k=0.05,
-            provider=GroqProvider(model="llama3-8b-8192"),
+            provider=GroqProvider(model=settings.groq_model_fast),
         )
         registry["balanced"] = ModelProfile(
             alias="balanced",
-            display_name="Groq Llama3-70B",
-            model_id="llama3-70b-8192",
+            display_name=f"Groq ({settings.groq_model_balanced})",
+            model_id=settings.groq_model_balanced,
             max_input_tokens=8_000,
             cost_per_1k=0.59,
-            provider=GroqProvider(model="llama3-70b-8192"),
+            provider=GroqProvider(model=settings.groq_model_balanced),
         )
 
     if settings.vllm_base_url:

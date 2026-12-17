@@ -12,7 +12,8 @@ class Settings(BaseSettings):
 
     # --- Groq cloud fallback ─────────────────────────────────────────────────
     groq_api_key: str = ""
-    groq_model: str = "llama3-8b-8192"
+    groq_model_fast: str = "openai/gpt-oss-20b"
+    groq_model_balanced: str = "openai/gpt-oss-120b"
 
     # --- Redis ───────────────────────────────────────────────────────────────
     redis_url: str = "redis://localhost:6379/0"
